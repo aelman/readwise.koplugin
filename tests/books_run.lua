@@ -132,8 +132,13 @@ function fake:updateBooks(items)
 end
 function fake:createBooks(items)
     table.insert(self.created, items[1])
-    table.insert(library, { id = 99, title = items[1].product.title or "By ISBN", status = "currently_reading", product = {} })
-    return true, { { status = "created", book_id = 99, matched_by = "isbn" } }
+    if self.existing_id then
+        return true, { { status = "existing", book_id = self.existing_id, matched_by = "isbn" } }
+    end
+    self.next_id = (self.next_id or 98) + 1
+    local id = self.next_id
+    table.insert(library, { id = id, title = items[1].product.title or "By ISBN", status = "currently_reading", product = {} })
+    return true, { { status = "created", book_id = id, matched_by = "isbn" } }
 end
 local local_books = {
     { md5 = "md5dune", file = "/books/dune.epub", title = "Dune", authors = "Frank Herbert", isbns = {} },
@@ -215,6 +220,57 @@ fake.sessions = {}
 sync = Sync:new{ api = fake, state = st2, db = db, local_books = local_books, device = device, now = T0 + 100000 }
 stats = sync:run()
 check(stats.sessions == 0 and #fake.sessions == 0, "sync: 'from now on' skips earlier sessions")
+
+-- 7. Readwise Reader files: EPUBs are added to Readwise Books, PDFs synced only if already there
+table.insert(library, { id = 7, title = "Known Paper", author = "Dr Known", status = "want_to_read", product = {} })
+table.insert(library, { id = 8, title = "Shelved Elsewhere", author = "Ed Itor", status = "finished",
+    started_reading_at = "2025-01-01T00:00:00Z", product = { isbn = "9780306406157" } })
+w = SQ3.open(dbpath)
+w:exec([[INSERT INTO book (id, title, authors, pages, md5) VALUES (6, 'Reader Epub', 'Ann Author', 100, 'md5rwepub'),
+    (7, 'Some Paper', 'Prof X', 10, 'md5rwpdf'), (8, 'Known Paper', 'Dr Known', 10, 'md5rwpdf2'),
+    (9, 'Catalog Twin', 'Ed Itor', 10, 'md5twin');]])
+addRows(6, { {1, 200000, 120}, {2, 200120, 120} })
+addRows(7, { {1, 200000, 120, 10} })
+addRows(8, { {1, 200000, 120, 10} })
+addRows(9, { {1, 200000, 120, 10} })
+w:close()
+db:close(); db = Stats.open(dbpath)
+local reader_books = {
+    { md5 = "md5rwepub", file = "/Readwise/epub.epub", title = "Reader Epub", authors = "Ann Author", isbns = {},
+        from_reader = true, kind = "epub" },
+    { md5 = "md5rwpdf", file = "/Readwise/paper.pdf", title = "Some Paper", authors = "Prof X", isbns = {},
+        from_reader = true, kind = "pdf" },
+    { md5 = "md5rwpdf2", file = "/Readwise/known.pdf", title = "Known Paper", authors = "Dr Known", isbns = {},
+        from_reader = true, kind = "pdf" },
+}
+local st3 = store()
+st3:saveSetting("since", 0)
+fake.sessions, fake.updates, fake.created = {}, {}, {}
+sync = Sync:new{ api = fake, state = st3, db = db, local_books = reader_books, device = device, now = T0 + 300000 }
+stats = sync:run()
+local sent_for = {}
+for _, it in ipairs(fake.sessions) do sent_for[it.book_id] = (sent_for[it.book_id] or 0) + 1 end
+local epub_link = st3.data.links.md5rwepub
+check(#stats.added == 1 and stats.added[1] == "Reader Epub" and epub_link and epub_link.how == "added",
+    "reader: EPUB added to Readwise Books")
+check(fake.created[1].status == "currently_reading" and fake.created[1].started_reading_at == Sync.iso(T0 + 200000)
+    and fake.created[1].product.title == "Reader Epub", "reader: added as Currently reading, started when first read")
+check(sent_for[epub_link.book_id] == 1, "reader: EPUB's session sent")
+check(st3.data.links.md5rwpdf == nil and #fake.created == 1, "reader: PDF not in Books isn't added")
+check(#stats.unmatched == 0, "reader: unmatched PDF not reported")
+check(st3.data.links.md5rwpdf2 and st3.data.links.md5rwpdf2.book_id == 7 and sent_for[7] == 1,
+    "reader: PDF already in Books is matched and synced")
+fake.sessions, fake.created = {}, {}
+stats = sync:run()
+check(#fake.created == 0 and #stats.added == 0 and #fake.sessions == 0, "reader: added only once")
+-- adding a book Readwise already has under another title: its shelf and dates are put back
+fake.existing_id, fake.updates = 8, {}
+local twin = { md5 = "md5twin", stats_id = 9, title = "Catalog Twin", authors = "Ed Itor", isbns = { "9780306406157" } }
+local lb2 = sync:addToBooks(twin)
+check(lb2 and lb2.id == 8 and st3.data.links.md5twin.book_id == 8, "reader: existing book linked")
+check(#fake.updates == 1 and fake.updates[1].id == 8 and fake.updates[1].status == "finished"
+    and fake.updates[1].started_reading_at == "2025-01-01T00:00:00Z", "reader: existing book's shelf and date restored")
+fake.existing_id = nil
 db:close()
 
 print(failed == 0 and "ALL PASSED" or (failed .. " FAILED"))

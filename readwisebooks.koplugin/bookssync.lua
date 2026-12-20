@@ -45,7 +45,7 @@ function Sync:books()
             if (not authors or authors == "") and s.authors ~= "N/A" then authors = s.authors end
             table.insert(out, { md5 = b.md5, file = b.file, stats_id = s.id,
                 title = (b.title and b.title ~= "") and b.title or s.title, authors = authors,
-                isbns = b.isbns or {}, complete = b.complete })
+                isbns = b.isbns or {}, complete = b.complete, from_reader = b.from_reader, kind = b.kind })
         end
     end
     table.sort(out, function(a, b) return (a.title or ""):lower() < (b.title or ""):lower() end)
@@ -88,17 +88,41 @@ function Sync:unlink(md5)
     self.state:flush()
 end
 
---- Add `book` to your Readwise Books library (by ISBN, or title and author) and link it.
--- @return ok, error
-function Sync:addToBooks(book)
-    local product = book.isbns[1] and { isbn = book.isbns[1] } or { title = book.title, author = book.authors }
-    local ok, results = self.api:createBooks({ { product = product, status = "currently_reading" } })
-    local r = ok and results[1]
-    if r and (r.status == "created" or r.status == "existing") and r.book_id then
-        self:link(book.md5, { id = r.book_id, title = book.title }, "added")
-        return true
+--- Add `book` to your Readwise Books library (by ISBN, or title and author) as Currently
+-- reading, started when you first opened it, and link it.
+-- If Readwise finds it's a book you already have (under another title), it updates that
+-- book instead; its shelf and dates are then put back as they were.
+-- @param by_id optional { [id] = library book } (fetched when not given)
+-- @return the linked library book, or nil and an error
+function Sync:addToBooks(book, by_id)
+    if not by_id then
+        local ok, library = self.api:listBooks()
+        if not ok then return nil, library end
+        by_id = {}
+        for _, lb in ipairs(library) do by_id[lb.id] = lb end
     end
-    return false, (r and r.error) or results
+    local first = self.db and book.stats_id and Stats.rows(self.db, book.stats_id, 0)[1]
+    local started = first and iso(first.start_time) or nil
+    local product = book.isbns[1] and { isbn = book.isbns[1] } or { title = book.title, author = book.authors }
+    local ok, results = self.api:createBooks({ { product = product, status = "currently_reading",
+        started_reading_at = started } })
+    local r = ok and results[1]
+    if not (r and (r.status == "created" or r.status == "existing") and r.book_id) then
+        return nil, (r and r.error) or results
+    end
+    local before = by_id[r.book_id]
+    if before then
+        local restore = { id = before.id }
+        if before.status ~= "currently_reading" and before.status ~= "unsorted" then restore.status = before.status end
+        if before.started_reading_at then restore.started_reading_at = before.started_reading_at end
+        if restore.status or restore.started_reading_at then self.api:updateBooks({ restore }) end
+        self:link(book.md5, before, "existing")
+        return before
+    end
+    local lb = { id = r.book_id, title = book.title, status = "currently_reading", started_reading_at = started }
+    by_id[lb.id] = lb
+    self:link(book.md5, lb, "added")
+    return lb
 end
 
 --- Link unlinked books that match a library book by ISBN or title and author.
@@ -131,17 +155,31 @@ function Sync:run(progress)
     local by_id = {}
     for _, lb in ipairs(library) do by_id[lb.id] = lb end
 
-    local stats = { sessions = 0, books = 0, shelved = 0, unmatched = {}, missing = {} }
+    local stats = { sessions = 0, books = 0, shelved = 0, unmatched = {}, missing = {}, added = {}, add_failed = {} }
     stats.matched = self:autoMatch(books, library)
     self.state:flush()
 
     local links, sent, shelved = self:get("links"), self:get("sent"), self:get("shelved")
+    -- Readwise Reader EPUBs that aren't in Readwise Books yet are added to it
+    for _, b in ipairs(books) do
+        if b.from_reader and b.kind == "epub" and not links[b.md5] and #self:pending(b) > 0 then
+            if progress(string.format("Adding to Readwise Books\n%s", b.title)) == false then return nil, "aborted" end
+            local lb, err = self:addToBooks(b, by_id)
+            if lb then
+                table.insert(stats.added, b.title)
+            else
+                table.insert(stats.add_failed, b.title)
+                if err == "network_error" then return nil, err end
+            end
+        end
+    end
     local shelf_updates = {}
     for _, b in ipairs(books) do
         local link = links[b.md5]
         local lb = link and link.book_id and by_id[link.book_id]
         if not link then
-            if #self:pending(b) > 0 then table.insert(stats.unmatched, b) end
+            -- Readwise Reader PDFs are synced only when they're in Readwise Books already
+            if not b.from_reader and #self:pending(b) > 0 then table.insert(stats.unmatched, b) end
         elseif link.skip then -- luacheck: ignore 542
             -- not synced
         elseif not lb then

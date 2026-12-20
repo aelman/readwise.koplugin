@@ -87,7 +87,7 @@ For example, a two-finger swipe down for **Readwise: browse Later** opens your L
 
 `readwisebooks.koplugin` sends your reading in KOReader to [Readwise Books](https://readwise.io/books): each reading session (when you read, for how long, and from what % to what %), so your progress, stats and reading streaks there include what you read on the Kindle. It also moves a book to **Currently reading** when you start it and to **Finished** when you mark it finished in KOReader (book status › Finished).
 
-It works with the books you open in KOReader: EPUB, PDF, MOBI/AZW3 without DRM, and so on. KOReader can't open Kindle Store books (they're DRM-protected), so reading in Amazon's own reader isn't covered here. Readwise Books can import that from Kindle itself. Articles and documents from Readwise Reader (the `Readwise` folder) are left out too: their progress goes to Reader through the other plugin.
+It works with the books you open in KOReader: EPUB, PDF, MOBI/AZW3 without DRM, and so on. KOReader can't open Kindle Store books (they're DRM-protected), so reading in Amazon's own reader isn't covered here. Readwise Books can import that from Kindle itself. From the Readwise Reader plugin's `Readwise` folder, **EPUBs** count as books: one that isn't in your Readwise Books library yet is added to it (Currently reading, started when you first opened it), and its reading is sent. **PDFs** there are synced only if they're already in your Readwise Books library, since many are papers or reports rather than books. Articles are always left out. Readwise doesn't pass Reader progress on to Readwise Books, so nothing is counted twice.
 
 **Needs:** KOReader's **Reading statistics** plugin turned on (it is by default), since that's where the reading times come from, and a Readwise account with Readwise Books.
 
@@ -96,12 +96,13 @@ It works with the books you open in KOReader: EPUB, PDF, MOBI/AZW3 without DRM, 
 **Use:** **Tools › Readwise Books**:
 
 - **Sync now** sends new reading sessions. The first time, it asks whether to send your earlier reading history from KOReader's statistics too, or only sessions from now on.
-- **Match books** lists your books in KOReader and whether each is matched to a book in your Readwise Books library. Books are matched automatically by ISBN (from the EPUB's metadata) or by exact title and author. For a book that isn't matched, tap it to choose the right book from your library, add it to Readwise Books, or not sync it at all. Books are never added to your library unless you choose to.
+- **Match books** lists your books in KOReader and whether each is matched to a book in your Readwise Books library. Books are matched automatically by ISBN (from the EPUB's metadata) or by exact title and author. For a book that isn't matched, tap it to choose the right book from your library, add it to Readwise Books, or not sync it at all. Other than EPUBs from the `Readwise` folder, books are never added to your library unless you choose to.
 - **Settings:** moving books between shelves (on by default), syncing right after you close a book when Wi-Fi is on (on by default), and the access token.
 
 Notes:
 
 - A session is a stretch of reading without a break of 15 minutes or more. Sessions shorter than a minute are left out.
+- If Readwise recognizes a book being added as one you already have (say, under another title), it links to that one and keeps its shelf and dates.
 - Each session is sent once; the plugin remembers what it sent. If you delete a session in Readwise Books, it isn't sent again.
 - The Readwise Books API is marked experimental by Readwise, so it may change.
 

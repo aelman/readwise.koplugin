@@ -93,7 +93,9 @@ local function readerFolder()
     return home .. "/Readwise"
 end
 
---- Books from KOReader's history: { md5, file, title, authors, isbns, complete }
+--- Books from KOReader's history: { md5, file, title, authors, isbns, complete, from_reader, kind }
+-- From the Readwise Reader folder, only EPUBs and PDFs count (articles are left out); they're
+-- marked from_reader, so EPUBs are added to Readwise Books and PDFs synced only if already there.
 function ReadwiseBooks:localBooks()
     local DocSettings = require("docsettings")
     local ReadHistory = require("readhistory")
@@ -102,7 +104,9 @@ function ReadwiseBooks:localBooks()
     for _, item in ipairs(ReadHistory.hist or {}) do
         local file = item.file
         local ext = file and util.getFileNameSuffix(file):lower()
-        if file and not seen[file] and ReadwiseBooks.FORMATS[ext] and file:sub(1, #skip_dir) ~= skip_dir
+        local from_reader = file and file:sub(1, #skip_dir) == skip_dir
+        if file and not seen[file] and ReadwiseBooks.FORMATS[ext]
+                and (not from_reader or ext == "epub" or ext == "pdf")
                 and lfs.attributes(file, "mode") == "file" then
             seen[file] = true
             local md5 = util.partialMD5(file)
@@ -116,6 +120,7 @@ function ReadwiseBooks:localBooks()
                     authors = props.authors and props.authors:gsub("\n", ", ") or nil,
                     isbns = Match.isbnsFrom(props.identifiers),
                     complete = summary.status == "complete",
+                    from_reader = from_reader or nil, kind = ext,
                 })
             end
         end
@@ -170,6 +175,12 @@ local function summary(stats)
         table.insert(lines, _("No new reading sessions to send."))
     end
     if stats.matched > 0 then table.insert(lines, T(_("Matched %1 books to your library."), stats.matched)) end
+    if #stats.added > 0 then
+        table.insert(lines, T(_("Added to Readwise Books: %1"), table.concat(stats.added, ", ")))
+    end
+    if #stats.add_failed > 0 then
+        table.insert(lines, T(_("Couldn't add to Readwise Books: %1"), table.concat(stats.add_failed, ", ")))
+    end
     if stats.shelved > 0 then table.insert(lines, T(_("Moved %1 books to a new shelf."), stats.shelved)) end
     if #stats.missing > 0 then
         table.insert(lines, T(_("No longer in Readwise Books, matched again next time: %1"), table.concat(stats.missing, ", ")))
@@ -312,16 +323,19 @@ function ReadwiseBooks:bookActions(book)
         else
             info = _("Not matched to a book in your Readwise Books library yet.")
             add(_("Choose from my Readwise Books library…"), function() self:chooseFromLibrary(book, sync) end)
-            add(_("Add to Readwise Books"), function()
+            if not (book.from_reader and book.kind == "pdf") then add(_("Add to Readwise Books"), function()
                 NetworkMgr:runWhenOnline(function()
+                    local db = Stats.open(DataStorage:getSettingsDir() .. "/statistics.sqlite3")
+                    sync.db = db
                     local ok, err = sync:addToBooks(book)
+                    if db then db:close() end
                     if ok then
                         self:refreshMatches()
                     else
                         UIManager:show(InfoMessage:new{ text = errorText(err) })
                     end
                 end)
-            end)
+            end) end
         end
         add(_("Don't sync this book"), function() sync:skip(book.md5); self:refreshMatches() end)
     end
