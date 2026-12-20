@@ -103,23 +103,80 @@ function Readwise:getSync()
             local FileManager = require("apps/filemanager/filemanager")
             FileManager:deleteFile(path, true)
         end,
-        set_cover = function(path, data, ext)
-            return self:setCover(path, data, ext)
+        set_cover = function(path, data, ext, info)
+            return self:setCover(path, data, ext, info)
         end,
     })
 end
 
---- Save `data` as the KOReader cover of `path`, unless it already has a custom cover
--- (e.g. one you chose yourself).
-function Readwise:setCover(path, data, ext)
+--- Draw a book-like cover: the image on top (cropped to fill), then the site name and
+-- the title. Grayscale on e-ink, color on color screens.
+-- @return true if written to `out_path`
+function Readwise:drawCover(data, info, out_path)
+    local Blitbuffer = require("ffi/blitbuffer")
+    local RenderImage = require("ui/renderimage")
+    local TextBoxWidget = require("ui/widget/textboxwidget")
+    local TextWidget = require("ui/widget/textwidget")
+    local Font = require("ui/font")
+    local Screen = require("device").screen
+    local lfs = require("libs/libkoreader-lfs")
+    local W, H, IMG_H, PAD = 480, 640, 360, 22
+    local img = RenderImage:renderImageData(data, #data, false)
+    if not img then return false end
+    local iw, ih = img:getWidth(), img:getHeight()
+    local scale = math.max(W / iw, IMG_H / ih)
+    local sw, sh = math.max(W, math.ceil(iw * scale)), math.max(IMG_H, math.ceil(ih * scale))
+    img = RenderImage:scaleBlitBuffer(img, sw, sh, true)
+    local color = Screen.isColorEnabled and Screen:isColorEnabled()
+    local bb = Blitbuffer.new(W, H, color and Blitbuffer.TYPE_BBRGB24 or Blitbuffer.TYPE_BB8)
+    bb:fill(Blitbuffer.COLOR_WHITE)
+    bb:blitFrom(img, 0, 0, math.floor((sw - W) / 2), math.floor((sh - IMG_H) / 2), W, IMG_H)
+    img:free()
+    bb:paintRect(0, IMG_H, W, 3, Blitbuffer.COLOR_BLACK)
+    -- Font sizes are scaled by screen DPI; undo that so covers look the same everywhere
+    local dpi = Screen:scaleBySize(1000) / 1000
+    local function face(file, px) return Font:getFace(file, math.max(1, math.floor(px / dpi + 0.5))) end
+    local y = IMG_H + PAD
+    local site = info.site or info.author
+    if site and site ~= "" then
+        local w = TextWidget:new{ text = site:upper(), face = face("NotoSans-Regular.ttf", 20),
+            max_width = W - 2 * PAD, fgcolor = Blitbuffer.COLOR_DARK_GRAY }
+        w:paintTo(bb, PAD, y)
+        y = y + w:getSize().h + 6
+        w:free()
+    end
+    local title = TextBoxWidget:new{ text = info.title or "", face = face("NotoSans-Bold.ttf", 38),
+        width = W - 2 * PAD, height = H - y - PAD, height_overflow_show_ellipsis = true }
+    title:paintTo(bb, PAD, y)
+    title:free()
+    local ok = pcall(bb.writePNG, bb, out_path)
+    bb:free()
+    return ok and lfs.attributes(out_path, "mode") == "file"
+end
+
+--- Save a cover for `path` from image `data`, unless it already has a custom cover
+-- (e.g. one you chose yourself). info.replace: replace our older plain cover.
+function Readwise:setCover(path, data, ext, info)
     local DocSettings = require("docsettings")
-    if DocSettings:findCustomCoverFile(path) then return "exists" end
+    info = info or {}
+    local existing = DocSettings:findCustomCoverFile(path)
+    if existing and not info.replace then return "exists" end
     local dir = DocSettings:getSidecarDir(path)
     require("util").makePath(dir)
-    local fh = io.open(dir .. "/cover." .. ext, "wb")
-    if not fh then return nil end
-    fh:write(data)
-    fh:close()
+    local tmp = dir .. "/readwise-cover.png"
+    local ok, drawn = pcall(self.drawCover, self, data, info, tmp)
+    if not ok then logger.warn("Readwise: could not draw cover", drawn) end
+    if existing then os.remove(existing) end
+    if ok and drawn then
+        os.rename(tmp, dir .. "/cover.png")
+    else
+        -- fall back to the plain image
+        os.remove(tmp)
+        local fh = io.open(dir .. "/cover." .. ext, "wb")
+        if not fh then return nil end
+        fh:write(data)
+        fh:close()
+    end
     Readwise.new_covers = Readwise.new_covers or {}
     table.insert(Readwise.new_covers, path)
     return "set"

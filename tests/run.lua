@@ -352,9 +352,10 @@ check(io.open(base .. "/.images/01IMGAAAAAAAAAAAAAAAAAAAA1/1.jpg") == nil and pi
 remote["https://img.com/cover.jpg"] = jpg(1200, 630)
 remote["https://img.com/tiny.png"] = png(120, 80)
 local covers = {}
+local last_info
 local cover_answer = "set"
 local csync = Sync:new(lib, api, { delete_file = function(p) os.remove(p) end,
-    set_cover = function(path, data, ext) covers[path] = ext; return cover_answer end })
+    set_cover = function(path, data, ext, info) covers[path] = ext; last_info = info; return cover_answer end })
 local function addDoc(id, title, extra)
     local d = { id = id, title = title, location = "new", category = "article", html_content = "<p>" .. title .. "</p>",
         saved_at = "2026-12-15", parent_id = NULL, image_url = NULL }
@@ -369,7 +370,8 @@ addDoc("01CVRAAAAAAAAAAAAAAAAAAAA5", "Broken cover", { image_url = "https://img.
 stats = csync:syncAll()
 local c1, c2, c3, c4, c5 = lib:getDoc("01CVRAAAAAAAAAAAAAAAAAAAA1"), lib:getDoc("01CVRAAAAAAAAAAAAAAAAAAAA2"),
     lib:getDoc("01CVRAAAAAAAAAAAAAAAAAAAA3"), lib:getDoc("01CVRAAAAAAAAAAAAAAAAAAAA4"), lib:getDoc("01CVRAAAAAAAAAAAAAAAAAAAA5")
-check(covers[c1.file] == "jpg" and c1.cover == 1, "covers: preview image set as cover")
+check(covers[c1.file] == "jpg" and c1.cover == 2 and last_info and last_info.title == "With cover" and not last_info.replace,
+    "covers: preview image set as cover, with the title")
 check(covers[c2.file] == nil and c2.cover == 0, "covers: too-small image skipped")
 check(covers[c3.file] == nil and c3.cover == 0, "covers: no preview image")
 check(covers[c4.file] == nil and c4.cover == nil, "covers: none for emails by default")
@@ -387,7 +389,13 @@ check(c5.cover == 0, "covers: give up after 3 failed tries")
 cover_answer = "exists"
 c1.cover = nil
 csync:syncAll()
-check(c1.cover == 1, "covers: existing custom cover kept and recorded")
+check(c1.cover == 2, "covers: existing custom cover kept and recorded")
+-- a plain cover from v1.2.0 is redrawn with the title
+cover_answer = "set"
+c1.cover = 1
+covers = {}
+csync:syncAll()
+check(covers[c1.file] == "jpg" and last_info.replace == true and c1.cover == 2, "covers: older plain cover replaced")
 cover_answer = "set"
 -- older entry from before covers existed: its preview image isn't known yet, so it's fetched
 c1.cover, c1.image_url, c1.image_url_known = nil, nil, nil
@@ -396,7 +404,7 @@ for _, d in ipairs(server.docs) do if d.id == c1.id then d.reading_progress = 0.
 lib:set("max_per_location", 1)
 covers = {}
 csync:syncAll()
-check(covers[c1.file] == "jpg" and c1.cover == 1, "covers: unknown preview image looked up for older documents")
+check(covers[c1.file] == "jpg" and c1.cover == 2, "covers: unknown preview image looked up for older documents")
 lib:set("max_per_location", 50)
 lib:set("covers", false)
 c1.cover = nil

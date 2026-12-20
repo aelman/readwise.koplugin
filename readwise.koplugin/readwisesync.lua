@@ -20,7 +20,8 @@ Sync.LOCATION_NAMES = { new = "Inbox", later = "Later", shortlist = "Shortlist",
 -- @param api  readwiseapi instance
 -- @param opts { is_open = function(path) -> bool, delete_file = function(path),
 --   is_used = function(path) -> bool,
---   set_cover = function(doc_path, data, ext) -> "set" | "exists" | nil (nil = failed) }
+--   set_cover = function(doc_path, data, ext, info) -> "set" | "exists" | nil (nil = failed);
+--     info = { title, site, author, replace = true to replace the plain cover an older version set } }
 function Sync:new(lib, api, opts)
     opts = opts or {}
     return setmetatable({
@@ -89,6 +90,14 @@ Sync.COVER_FORMATS = { jpg = true, png = true, gif = true, webp = true } -- what
 Sync.COVER_MIN_SIDE = 200
 Sync.COVER_MAX_PIXELS = 4000000
 Sync.COVER_MAX_BYTES = 2 * 1024 * 1024
+-- entry.cover: nil = not tried, 0 = no usable image, 1 = plain image (v1.2.0), 2 = image with title
+Sync.COVER_VERSION = 2
+
+--- Does this document need a (new) cover?
+function Sync:needsCover(entry)
+    return (entry.cover == nil or (entry.cover ~= 0 and entry.cover < Sync.COVER_VERSION))
+        and fileExists(entry.file) and self:wantCover(entry)
+end
 
 --- Should this document get Readwise's preview image as its KOReader cover?
 function Sync:wantCover(entry)
@@ -99,7 +108,8 @@ function Sync:wantCover(entry)
 end
 
 --- Download the preview image and set it as the cover. Records the outcome in
--- entry.cover: 1 = done (or the document already had a custom cover), 0 = no usable image.
+-- entry.cover (see Sync.COVER_VERSION); a custom cover the document already has (e.g. one
+-- you chose) counts as done.
 -- Network failures are retried at the next syncs, up to 3 tries.
 -- @return true if a cover was set
 function Sync:fetchCover(entry)
@@ -119,9 +129,12 @@ function Sync:fetchCover(entry)
         entry.cover = 0
         return false
     end
-    local res = self.set_cover(entry.file, data, ext)
+    local res = self.set_cover(entry.file, data, ext, {
+        title = entry.title, site = entry.site_name, author = entry.author,
+        replace = entry.cover ~= nil, -- an older plain cover of ours
+    })
     if res == "set" or res == "exists" then
-        entry.cover = 1
+        entry.cover = Sync.COVER_VERSION
         entry.cover_tries = nil
         return res == "set"
     end
@@ -204,7 +217,7 @@ function Sync:downloadDocument(id)
     if not ok then return nil, doc end
     local entry = self.lib:upsertFromApi(doc)
     local path, err = self:writeDocument(entry, doc)
-    if path and self:wantCover(entry) and entry.cover == nil then self:fetchCover(entry) end
+    if path and self:needsCover(entry) then self:fetchCover(entry) end
     self.lib:flush()
     return path, err
 end
@@ -474,8 +487,7 @@ function Sync:syncAll(progress)
         local n = 0
         for _, entry in pairs(self.lib:allDocs()) do
             if os.time() >= cover_until then break end
-            if entry.cover == nil and fileExists(entry.file) and self:wantCover(entry)
-                    and (entry.image_url or entry.image_url_known) then
+            if self:needsCover(entry) and (entry.image_url or entry.image_url_known) then
                 n = n + 1
                 if n % 5 == 1 and progress(string.format("Adding covers\n%s", entry.title)) == false then
                     return nil, "aborted"
