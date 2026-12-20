@@ -1,0 +1,366 @@
+--[[--
+Sync engine: downloads documents, replays queued changes, and pushes highlights.
+Has no UI code, so it can be tested outside KOReader.
+
+@module readwise.sync
+]]
+
+local Html = require("readwisehtml")
+local lfs = require("libs/libkoreader-lfs")
+local logger = require("logger")
+
+local Sync = {}
+Sync.__index = Sync
+
+Sync.LOCATIONS = { "new", "later", "shortlist", "archive" }
+Sync.LOCATION_NAMES = { new = "Inbox", later = "Later", shortlist = "Shortlist", archive = "Archive", feed = "Feed" }
+
+-- @param lib  readwiselibrary singleton
+-- @param api  readwiseapi instance
+-- @param opts { is_open = function(path) -> bool, delete_file = function(path) }
+function Sync:new(lib, api, opts)
+    opts = opts or {}
+    return setmetatable({
+        lib = lib,
+        api = api,
+        is_open = opts.is_open or function() return false end,
+        -- true if the file has been opened in KOReader (has reading data/highlights)
+        is_used = opts.is_used or function() return false end,
+        delete_file = opts.delete_file or function(path) os.remove(path) end,
+    }, self)
+end
+
+local function fileExists(path)
+    return path and lfs.attributes(path, "mode") == "file"
+end
+Sync.fileExists = fileExists
+
+local function mkdirp(dir)
+    if lfs.attributes(dir, "mode") == "directory" then return true end
+    local path = ""
+    for part in dir:gmatch("[^/]+") do
+        path = path .. "/" .. part
+        if lfs.attributes(path, "mode") ~= "directory" then
+            local ok, err = lfs.mkdir(path)
+            if not ok then return false, err end
+        end
+    end
+    return true
+end
+
+local function normalizeText(text)
+    return (tostring(text or ""):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", ""))
+end
+Sync.normalizeText = normalizeText
+
+local function isoNow()
+    return os.date("!%Y-%m-%dT%H:%M:%SZ")
+end
+
+--- Convert KOReader's local "YYYY-MM-DD HH:MM:SS" into ISO-8601 UTC.
+local function toIso(datetime)
+    if type(datetime) ~= "string" then return isoNow() end
+    local y, mo, d, h, mi, s = datetime:match("(%d+)-(%d+)-(%d+) (%d+):(%d+):(%d+)")
+    if not y then return isoNow() end
+    local t = os.time{ year = tonumber(y), month = tonumber(mo), day = tonumber(d),
+                       hour = tonumber(h), min = tonumber(mi), sec = tonumber(s) }
+    return os.date("!%Y-%m-%dT%H:%M:%SZ", t)
+end
+Sync.toIso = toIso
+
+function Sync:isWanted(location)
+    return location and self.lib:get("locations")[location] == true
+end
+
+--- Write a document (from an API result that includes content) to disk.
+-- @return path or nil, err
+function Sync:writeDocument(entry, api_doc)
+    local dir = self.lib:getDirectory()
+    local ok, err = mkdirp(dir)
+    if not ok then return nil, "mkdir failed: " .. tostring(err) end
+
+    local base = Html.safeName(entry.title) .. " [" .. tostring(entry.id):sub(-8) .. "]"
+    local category = entry.category
+    local raw = api_doc.raw_source_url
+    if (category == "pdf" or category == "epub") and type(raw) == "string" then
+        if not self.lib:get("include_pdf_epub") then return nil, "skipped" end
+        local path = dir .. "/" .. base .. "." .. category
+        local dl_ok, dl_err = self.api.downloadFile(raw, path)
+        if not dl_ok then return nil, dl_err end
+        entry.file = path
+        return path
+    end
+
+    local html = api_doc.html_content
+    if type(html) ~= "string" or html == "" then
+        return nil, "no_content"
+    end
+    local path = dir .. "/" .. base .. ".html"
+    local fh = io.open(path, "wb")
+    if not fh then return nil, "cannot write " .. path end
+    fh:write(Html.build(entry, html))
+    fh:close()
+    entry.file = path
+    return path
+end
+
+--- Download one document by id (fetching content from the API).
+function Sync:downloadDocument(id)
+    local ok, doc = self.api:getDocument(id)
+    if not ok then return nil, doc end
+    local entry = self.lib:upsertFromApi(doc)
+    local path, err = self:writeDocument(entry, doc)
+    self.lib:flush()
+    return path, err
+end
+
+function Sync:getCap()
+    local cap = tonumber(self.lib:get("max_per_location")) or 0
+    return cap > 0 and cap or nil
+end
+
+--- Refresh document metadata for one location (no content).
+-- With a cap, only the newest documents are listed (at least 200, so Browse can
+-- reach a bit further back than what is downloaded).
+function Sync:refreshLocation(location)
+    local cap = self:getCap()
+    local limit = cap and math.max(cap, 200) or nil
+    local count = 0
+    local ok, docs = self.api:listDocuments({ location = location, limit = limit and math.min(limit, 100) },
+        limit and function(results)
+            count = count + #results
+            if count >= limit then return "stop" end
+        end or nil)
+    if not ok then return false, docs end
+    local seen = {}
+    for i, doc in ipairs(docs) do
+        if limit and i > limit then break end
+        self.lib:upsertFromApi(doc)
+        seen[doc.id] = true
+    end
+    -- documents we thought were here but aren't any more have moved elsewhere
+    -- (only knowable when we listed the whole location)
+    local complete = not limit or #docs < limit
+    for id, entry in pairs(self.lib:allDocs()) do
+        if entry.location == location and not seen[id] and complete then
+            entry.location = nil
+        end
+    end
+    self.lib:flush()
+    return true, #docs
+end
+
+--- Remove local copies of documents in `location` that are older than the newest N
+-- (`keep`), unless they are open or you've started reading them.
+-- Their metadata stays, so they still show in Browse and can be re-downloaded.
+-- @return number of files removed
+function Sync:trimLocation(location, keep)
+    local removed = 0
+    for id, entry in pairs(self.lib:allDocs()) do
+        if entry.location == location and not keep[id] and fileExists(entry.file)
+                and not self.is_open(entry.file) and not self.is_used(entry.file)
+                and not (entry.reading_progress and entry.reading_progress > 0.01) then
+            self.delete_file(entry.file)
+            entry.file = nil
+            removed = removed + 1
+        end
+    end
+    if removed > 0 then self.lib:flush() end
+    return removed
+end
+
+--- Send queued updates and highlights.
+-- @return sent_count, err (err is set when we stopped because of a network problem)
+function Sync:flushQueue()
+    local queue = self.lib:queue()
+    local remaining = {}
+    local sent = 0
+    local stop_err
+    for _, item in ipairs(queue) do
+        if stop_err then
+            table.insert(remaining, item)
+        elseif item.op == "update" then
+            local ok, err, code = self.api:updateDocument(item.id, item.fields)
+            if ok then
+                sent = sent + 1
+                local entry = self.lib:getDoc(item.id)
+                if entry then
+                    if item.fields.location then entry.location = item.fields.location end
+                    if item.fields.reading_progress then entry.reading_progress = item.fields.reading_progress end
+                end
+            elseif err == "http_error" and code and code >= 400 and code < 500 and code ~= 429 then
+                logger.warn("Readwise: dropping update for", item.id, "HTTP", code)
+            else
+                stop_err = err
+                table.insert(remaining, item)
+            end
+        elseif item.op == "highlight" then
+            local done, err = self:pushHighlight(item)
+            if done then
+                sent = sent + 1
+            elseif err then
+                stop_err = err
+                table.insert(remaining, item)
+            end
+        end
+    end
+    self.lib:setQueue(remaining)
+    return sent, stop_err
+end
+
+--- Push one queued highlight. Returns true when sent (or permanently failed),
+-- false + err for retryable errors.
+function Sync:pushHighlight(item)
+    local entry = self.lib:getDoc(item.id)
+    if not entry then return true end -- document gone; nothing to attach to
+    if entry.pushed and entry.pushed[item.key] then return true end
+    local text = normalizeText(item.text)
+    if text == "" then return true end
+    local note = item.note and normalizeText(item.note) or nil
+    if note == "" then note = nil end
+
+    -- 1. attach directly to the Reader document
+    local ok, err, code = self.api:createReaderHighlight(item.id, text, note)
+    if not ok and (err == "network_error" or code == 429 or (code and code >= 500)) then
+        return false, err
+    end
+    if not ok then
+        -- 2. text didn't match the Reader document exactly: fall back to the v2 highlights API
+        logger.info("Readwise: Reader highlight rejected (HTTP", code, "), using v2 API")
+        local hl = {
+            text = text:sub(1, 8191),
+            note = note and note:sub(1, 8191) or nil,
+            title = entry.title and entry.title:sub(1, 511) or nil,
+            author = entry.author and entry.author:sub(1, 1024) or nil,
+            source_url = entry.source_url or entry.url,
+            source_type = "koreader_readwise",
+            category = "articles",
+            highlighted_at = toIso(item.datetime),
+        }
+        ok, err, code = self.api:createV2Highlights({ hl })
+        if not ok then
+            if err == "network_error" or code == 429 or (code and code >= 500) then
+                return false, err
+            end
+            logger.warn("Readwise: highlight dropped, HTTP", code)
+            return true
+        end
+    end
+    entry.pushed = entry.pushed or {}
+    entry.pushed[item.key] = true
+    return true
+end
+
+--- Queue highlights from a KOReader annotation list that haven't been sent yet.
+-- @return number queued
+function Sync:queueAnnotations(entry, annotations)
+    local n = 0
+    for _, a in ipairs(annotations or {}) do
+        if a.drawer and a.text and a.text ~= "" then -- highlights only, not page bookmarks
+            local key = tostring(a.datetime) .. "|" .. tostring(a.pos0)
+            if not (entry.pushed and entry.pushed[key]) then
+                self.lib:queueHighlight(entry.id, key, a.text, a.note, a.datetime)
+                n = n + 1
+            end
+        end
+    end
+    return n
+end
+
+--- Full sync: replay queue, download wanted documents, and handle documents moved away.
+-- @param progress function(text) -> return false to abort
+-- @return stats table, or nil + err
+function Sync:syncAll(progress)
+    progress = progress or function() return true end
+    local stats = { sent = 0, downloaded = 0, removed = 0, failed = 0 }
+
+    if progress("Sending changes to Readwise…") == false then return nil, "aborted" end
+    local sent, qerr = self:flushQueue()
+    stats.sent = sent
+    if qerr == "network_error" then return nil, qerr end
+
+    local started = isoNow()
+    local last_sync = self.lib:get("last_sync")
+
+    -- 1. Download new/updated documents for each wanted location
+    for _, location in ipairs(Sync.LOCATIONS) do
+        if self:isWanted(location) then
+            local name = Sync.LOCATION_NAMES[location]
+            if progress("Fetching " .. name .. "…") == false then return nil, "aborted" end
+            local count = 0
+            local cap = self:getCap()
+            local listed = 0
+            local keep = {}
+            local ok, err = self.api:listDocuments({
+                location = location,
+                -- with a cap we always look at the newest N (cheap: 1-2 pages);
+                -- without one, only what changed since the last sync
+                updatedAfter = not cap and last_sync or nil,
+                withHtmlContent = true,
+                withRawSourceUrl = self.lib:get("include_pdf_epub") or nil,
+                limit = cap and math.min(cap, 50) or 50,
+            }, function(results)
+                for _, doc in ipairs(results) do
+                    local is_doc = doc.parent_id == nil or type(doc.parent_id) ~= "string"
+                    if is_doc and cap then
+                        if listed >= cap then return "stop" end
+                        listed = listed + 1
+                        keep[doc.id] = true
+                    end
+                    if is_doc then
+                        local entry = self.lib:upsertFromApi(doc)
+                        if not fileExists(entry.file) then
+                            count = count + 1
+                            if progress(string.format("%s: downloading %d\n%s", name, count, entry.title)) == false then
+                                return false
+                            end
+                            local path, werr = self:writeDocument(entry, doc)
+                            if path then
+                                stats.downloaded = stats.downloaded + 1
+                            elseif werr ~= "skipped" and werr ~= "no_content" then
+                                stats.failed = stats.failed + 1
+                                logger.warn("Readwise: could not save", entry.id, werr)
+                            end
+                        end
+                    end
+                end
+                self.lib:flush()
+                if cap and listed >= cap then return "stop" end
+            end)
+            if not ok then return nil, err end
+            if cap then
+                stats.trimmed = (stats.trimmed or 0) + self:trimLocation(location, keep)
+            end
+        end
+    end
+
+    -- 2. Documents that moved out of the wanted locations (e.g. archived elsewhere)
+    if last_sync then
+        if progress("Checking for moved documents…") == false then return nil, "aborted" end
+        local ok, docs = self.api:listDocuments({ updatedAfter = last_sync })
+        if not ok then return nil, docs end
+        for _, doc in ipairs(docs) do
+            local entry = self.lib:getDoc(doc.id)
+            if entry then
+                self.lib:upsertFromApi(doc)
+            end
+        end
+    end
+    for id, entry in pairs(self.lib:allDocs()) do
+        if entry.location and not self:isWanted(entry.location) and fileExists(entry.file)
+                and self.lib:get("delete_when_archived") and not self.is_open(entry.file) then
+            self.delete_file(entry.file)
+            entry.file = nil
+            stats.removed = stats.removed + 1
+        end
+        -- forget documents that are neither on disk nor in a wanted location
+        if not fileExists(entry.file) and not self:isWanted(entry.location) then
+            self.lib:removeDoc(id)
+        end
+    end
+
+    self.lib:set("last_sync", started)
+    return stats
+end
+
+return Sync

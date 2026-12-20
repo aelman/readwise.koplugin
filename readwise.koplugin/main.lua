@@ -1,0 +1,642 @@
+--[[--
+Readwise Reader for KOReader.
+
+Downloads your Readwise Reader documents for offline reading, and sends archive/move
+actions, reading progress and highlights back to Readwise.
+
+@module koplugin.readwise
+]]
+
+local ButtonDialog = require("ui/widget/buttondialog")
+local ConfirmBox = require("ui/widget/confirmbox")
+local Dispatcher = require("dispatcher")
+local Event = require("ui/event")
+local InfoMessage = require("ui/widget/infomessage")
+local InputDialog = require("ui/widget/inputdialog")
+local Menu = require("ui/widget/menu")
+local NetworkMgr = require("ui/network/manager")
+local Notification = require("ui/widget/notification")
+local Trapper = require("ui/trapper")
+local UIManager = require("ui/uimanager")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local logger = require("logger")
+local _ = require("gettext")
+local T = require("ffi/util").template
+
+local API = require("readwiseapi")
+local Library = require("readwiselibrary")
+local Sync = require("readwisesync")
+
+local NAMES = Sync.LOCATION_NAMES
+
+local Readwise = WidgetContainer:extend{
+    name = "readwise",
+    is_doc_only = false,
+}
+
+--- Folders searched for readwise_token.txt: the Kindle's USB root, the koreader
+-- folder, and KOReader's home folder.
+local function tokenFileDirs()
+    local dirs, seen = {}, {}
+    local function add(d)
+        if d and d ~= "" and not seen[d] then seen[d] = true; table.insert(dirs, d) end
+    end
+    add("/mnt/us")
+    add(require("datastorage"):getDataDir())
+    add(G_reader_settings and G_reader_settings:readSetting("home_dir"))
+    return dirs
+end
+
+function Readwise:checkTokenFile()
+    local result, path = self.lib:importTokenFile(tokenFileDirs())
+    if result == "imported" then
+        UIManager:show(InfoMessage:new{
+            text = _("Readwise access token imported from readwise_token.txt.\nThe file has been deleted."),
+            timeout = 5,
+        })
+    elseif result == "invalid" and not Readwise.warned_invalid_token then
+        Readwise.warned_invalid_token = true -- once per KOReader run
+        UIManager:show(InfoMessage:new{
+            text = T(_("Found %1 but it doesn't contain a valid Readwise token.\n\nPut only the token from readwise.io/access_token in the file."), path),
+        })
+    end
+end
+
+function Readwise:init()
+    self.lib = Library:load()
+    -- the plugin is created for every file manager/reader view; check the file each
+    -- time, it's just one small file read
+    UIManager:nextTick(function() self:checkTokenFile() end)
+    self.ui.menu:registerToMainMenu(self)
+    Dispatcher:registerAction("readwise_sync", {
+        category = "none", event = "ReadwiseSync", title = _("Readwise: sync now"), general = true,
+    })
+    Dispatcher:registerAction("readwise_archive", {
+        category = "none", event = "ReadwiseArchiveCurrent", title = _("Readwise: archive current document"), reader = true,
+    })
+    -- one action per location, so a gesture or Quick menu can jump straight to a list
+    for __, loc in ipairs(Sync.LOCATIONS) do
+        Dispatcher:registerAction("readwise_browse_" .. loc, {
+            category = "none", event = "ReadwiseBrowse", arg = loc,
+            title = T(_("Readwise: browse %1"), NAMES[loc]), general = true,
+        })
+    end
+end
+
+function Readwise:onReadwiseBrowse(location)
+    self:browse(location or "later")
+    return true
+end
+
+-- Helpers -----------------------------------------------------------------
+
+function Readwise:getSync()
+    return Sync:new(self.lib, API:new(self.lib:get("token")), {
+        is_open = function(path)
+            return self.ui.document ~= nil and self.ui.document.file == path
+        end,
+        is_used = function(path)
+            return require("docsettings"):hasSidecarFile(path) and true or false
+        end,
+        delete_file = function(path)
+            local FileManager = require("apps/filemanager/filemanager")
+            FileManager:deleteFile(path, true)
+        end,
+    })
+end
+
+function Readwise:hasToken()
+    local token = self.lib:get("token")
+    return token ~= nil and token ~= ""
+end
+
+function Readwise:requireToken()
+    if self:hasToken() then return true end
+    UIManager:show(InfoMessage:new{
+        text = _("Set your Readwise access token first:\nReadwise Reader › Settings › Access token.\n\nGet it at readwise.io/access_token"),
+    })
+    return false
+end
+
+function Readwise:currentEntry()
+    if not self.ui.document then return nil end
+    return self.lib:findByPath(self.ui.document.file)
+end
+
+function Readwise:getLastPercent()
+    if self.ui.paging then return self.ui.paging:getLastPercent() end
+    if self.ui.rolling then return self.ui.rolling:getLastPercent() end
+    return nil
+end
+
+function Readwise:openFile(path)
+    if self.ui.document then
+        self.ui:switchDocument(path)
+    else
+        require("apps/reader/readerui"):showReader(path)
+    end
+end
+
+function Readwise:refreshFileManager()
+    local FileManager = require("apps/filemanager/filemanager")
+    if FileManager.instance then FileManager.instance:onRefresh() end
+end
+
+local function notify(text)
+    UIManager:show(Notification:new{ text = text })
+end
+
+-- Menu --------------------------------------------------------------------
+
+function Readwise:addToMainMenu(menu_items)
+    local browse_items = {}
+    for __, loc in ipairs(Sync.LOCATIONS) do
+        table.insert(browse_items, {
+            text = NAMES[loc],
+            callback = function() self:browse(loc) end,
+        })
+    end
+
+    local function moveItem(loc)
+        return {
+            text = T(_("Move to %1"), NAMES[loc]),
+            enabled_func = function()
+                local e = self:currentEntry()
+                return e ~= nil and e.location ~= loc
+            end,
+            callback = function() self:moveCurrent(loc) end,
+        }
+    end
+
+    local location_items = {}
+    for __, loc in ipairs(Sync.LOCATIONS) do
+        table.insert(location_items, {
+            text = NAMES[loc],
+            checked_func = function() return self.lib:get("locations")[loc] == true end,
+            callback = function()
+                local locs = self.lib:get("locations")
+                locs[loc] = not locs[loc] or nil
+                if locs[loc] and loc == "archive" then
+                    UIManager:show(InfoMessage:new{
+                        text = _("Archive can contain a lot of documents. The first sync may take a long time."),
+                    })
+                end
+                self.lib:set("locations", locs)
+            end,
+        })
+    end
+
+    local cap_items = {}
+    for __, n in ipairs({ 25, 50, 100, 200, 0 }) do
+        table.insert(cap_items, {
+            text = n == 0 and _("All (can be thousands)") or T(_("Newest %1"), n),
+            radio = true,
+            checked_func = function() return (self.lib:get("max_per_location") or 0) == n end,
+            callback = function() self.lib:set("max_per_location", n) end,
+        })
+    end
+
+    local function toggle(text, key)
+        return {
+            text = text,
+            checked_func = function() return self.lib:get(key) == true end,
+            callback = function() self.lib:set(key, not self.lib:get(key)) end,
+        }
+    end
+
+    menu_items.readwise = {
+        text = _("Readwise Reader"),
+        sorting_hint = "tools",
+        sub_item_table = {
+            {
+                text = _("Sync now"),
+                callback = function() self:onReadwiseSync() end,
+            },
+            {
+                text = _("Browse"),
+                sub_item_table = browse_items,
+            },
+            {
+                text = _("Current document"),
+                enabled_func = function() return self:currentEntry() ~= nil end,
+                sub_item_table = {
+                    {
+                        text = _("Archive"),
+                        enabled_func = function()
+                            local e = self:currentEntry()
+                            return e ~= nil and e.location ~= "archive"
+                        end,
+                        callback = function() self:moveCurrent("archive") end,
+                    },
+                    moveItem("later"),
+                    moveItem("shortlist"),
+                    moveItem("new"),
+                    {
+                        text = _("Send progress and highlights now"),
+                        callback = function() self:pushCurrent(true) end,
+                    },
+                },
+            },
+            {
+                text = _("Open Readwise folder"),
+                callback = function() self:goToFolder() end,
+            },
+            {
+                text = _("Settings"),
+                sub_item_table = {
+                    {
+                        text_func = function()
+                            return self:hasToken() and _("Access token (set)") or _("Access token (not set)")
+                        end,
+                        keep_menu_open = true,
+                        callback = function(touchmenu) self:editToken(touchmenu) end,
+                    },
+                    {
+                        text = _("Test connection"),
+                        callback = function() self:testConnection() end,
+                    },
+                    {
+                        text = _("Locations to download"),
+                        sub_item_table = location_items,
+                    },
+                    {
+                        text_func = function()
+                            local n = self.lib:get("max_per_location") or 0
+                            return T(_("Documents per location: %1"), n == 0 and _("all") or n)
+                        end,
+                        sub_item_table = cap_items,
+                    },
+                    {
+                        text_func = function() return T(_("Download folder: %1"), self.lib:getDirectory()) end,
+                        keep_menu_open = true,
+                        callback = function(touchmenu) self:chooseFolder(touchmenu) end,
+                    },
+                    toggle(_("Download PDFs and EPUBs"), "include_pdf_epub"),
+                    toggle(_("Archive in Readwise when marked finished"), "archive_when_finished"),
+                    toggle(_("Delete local copy when archived"), "delete_when_archived"),
+                    toggle(_("Send progress and highlights on close"), "sync_on_close"),
+                    {
+                        text = _("Re-download everything on next sync"),
+                        keep_menu_open = true,
+                        callback = function()
+                            UIManager:show(ConfirmBox:new{
+                                text = _("Forget the last sync time? The next sync will check all documents again. Files you already have are kept."),
+                                ok_callback = function() self.lib:set("last_sync", nil) end,
+                            })
+                        end,
+                    },
+                },
+            },
+        },
+    }
+end
+
+-- Settings ----------------------------------------------------------------
+
+function Readwise:editToken(touchmenu)
+    local dialog
+    dialog = InputDialog:new{
+        title = _("Readwise access token"),
+        description = _("Get it at readwise.io/access_token"),
+        input = self.lib:get("token") or "",
+        buttons = {{
+            {
+                text = _("Cancel"), id = "close",
+                callback = function() UIManager:close(dialog) end,
+            },
+            {
+                text = _("Save"), is_enter_default = true,
+                callback = function()
+                    local token = (dialog:getInputText() or ""):gsub("%s", "")
+                    UIManager:close(dialog)
+                    self.lib:set("token", token)
+                    if touchmenu then touchmenu:updateItems() end
+                    if token ~= "" then self:testConnection() end
+                end,
+            },
+        }},
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function Readwise:testConnection()
+    if not self:requireToken() then return end
+    NetworkMgr:runWhenOnline(function()
+        local ok, code = API:new(self.lib:get("token")):checkAuth()
+        UIManager:show(InfoMessage:new{
+            text = ok and _("Connected to Readwise.")
+                or T(_("Could not connect to Readwise (%1). Check the token."), tostring(code or "network error")),
+        })
+    end)
+end
+
+function Readwise:chooseFolder(touchmenu)
+    require("ui/downloadmgr"):new{
+        onConfirm = function(path)
+            self.lib:set("directory", path .. "/Readwise")
+            if touchmenu then touchmenu:updateItems() end
+        end,
+    }:chooseDir()
+end
+
+function Readwise:goToFolder()
+    local dir = self.lib:getDirectory()
+    local lfs = require("libs/libkoreader-lfs")
+    if lfs.attributes(dir, "mode") ~= "directory" then
+        UIManager:show(InfoMessage:new{ text = _("Nothing downloaded yet. Run Sync now first.") })
+        return
+    end
+    if self.ui.document then self.ui:onClose() end
+    local FileManager = require("apps/filemanager/filemanager")
+    if FileManager.instance then
+        FileManager.instance:reinit(dir)
+    else
+        FileManager:showFiles(dir)
+    end
+end
+
+-- Sync --------------------------------------------------------------------
+
+function Readwise:onReadwiseSync()
+    if not self:requireToken() then return true end
+    NetworkMgr:runWhenOnline(function()
+        Trapper:wrap(function()
+            -- save any pending progress/highlights for the open document first
+            if self:currentEntry() then self:collectCurrent() end
+            local stats, err = self:getSync():syncAll(function(text)
+                return Trapper:info(text)
+            end)
+            Trapper:clear()
+            if not stats then
+                if err ~= "aborted" then
+                    UIManager:show(InfoMessage:new{ text = T(_("Readwise sync failed: %1"), tostring(err)) })
+                end
+                return
+            end
+            local lines = { T(_("Downloaded: %1"), stats.downloaded) }
+            if stats.sent > 0 then table.insert(lines, T(_("Changes sent: %1"), stats.sent)) end
+            if stats.removed > 0 then table.insert(lines, T(_("Removed (archived): %1"), stats.removed)) end
+            if (stats.trimmed or 0) > 0 then
+                table.insert(lines, T(_("Older unread copies removed: %1"), stats.trimmed))
+            end
+            if stats.failed > 0 then table.insert(lines, T(_("Failed: %1"), stats.failed)) end
+            local queued = #self.lib:queue()
+            if queued > 0 then table.insert(lines, T(_("Still queued: %1"), queued)) end
+            UIManager:show(InfoMessage:new{ text = _("Readwise sync complete") .. "\n\n" .. table.concat(lines, "\n"), timeout = 4 })
+            self:refreshFileManager()
+        end)
+    end)
+    return true
+end
+
+--- Send queued changes in the background if we're already online (never prompts for Wi-Fi).
+function Readwise:flushIfOnline(show_result)
+    if not self:hasToken() or #self.lib:queue() == 0 then return end
+    if not NetworkMgr:isOnline() then
+        if show_result then notify(_("Offline: changes queued for next sync")) end
+        return
+    end
+    local lib, token = self.lib, self.lib:get("token")
+    UIManager:scheduleIn(0.5, function()
+        local ok, sent, err = pcall(function()
+            return Sync:new(lib, API:new(token)):flushQueue()
+        end)
+        if not ok then logger.warn("Readwise: queue flush failed", sent) return end
+        if show_result then
+            if err then
+                notify(_("Readwise: will retry at next sync"))
+            else
+                notify(T(_("Readwise: %1 change(s) sent"), sent))
+            end
+        end
+    end)
+end
+
+-- Browse ------------------------------------------------------------------
+
+local function progressText(entry)
+    local parts = {}
+    if entry.reading_progress and entry.reading_progress > 0.005 then
+        table.insert(parts, string.format("%d%%", math.floor(entry.reading_progress * 100 + 0.5)))
+    end
+    if not Sync.fileExists(entry.file) then
+        table.insert(parts, "\u{2B07}") -- not downloaded yet
+    end
+    return table.concat(parts, " ")
+end
+
+function Readwise:browse(location)
+    if not self:requireToken() then return end
+    if NetworkMgr:isOnline() then
+        local info = InfoMessage:new{ text = T(_("Loading %1…"), NAMES[location]) }
+        UIManager:show(info)
+        UIManager:forceRePaint()
+        local ok, err = self:getSync():refreshLocation(location)
+        UIManager:close(info)
+        if not ok then
+            notify(T(_("Showing saved list (%1)"), tostring(err)))
+        end
+    end
+    self:showList(location)
+end
+
+function Readwise:showList(location)
+    local entries = self.lib:docsInLocation(location)
+    local items = {}
+    for __, entry in ipairs(entries) do
+        local subtitle = entry.author or entry.site_name
+        table.insert(items, {
+            text = subtitle and (entry.title .. " — " .. subtitle) or entry.title,
+            mandatory = progressText(entry),
+            entry = entry,
+        })
+    end
+    if #items == 0 then
+        table.insert(items, { text = _("No documents. Run Sync now, or check your connection."), dim = true })
+    end
+    local menu
+    menu = Menu:new{
+        title = T(_("Readwise · %1 (%2)"), NAMES[location], #entries),
+        item_table = items,
+        covers_fullscreen = true,
+        is_borderless = true,
+        is_popout = false,
+        title_bar_fm_style = true,
+        onMenuSelect = function(_menu, item)
+            if not item.entry then return end
+            self:openEntry(item.entry, menu)
+        end,
+        onMenuHold = function(_menu, item)
+            if not item.entry then return end
+            self:showDocActions(item.entry, location, menu)
+        end,
+    }
+    UIManager:show(menu)
+end
+
+function Readwise:showDocActions(entry, location, menu)
+    local dialog
+    local buttons = {
+        {{ text = _("Open"), callback = function() UIManager:close(dialog); self:openEntry(entry, menu) end }},
+    }
+    for __, loc in ipairs(Sync.LOCATIONS) do
+        if loc ~= entry.location then
+            table.insert(buttons, {{
+                text = loc == "archive" and _("Archive") or T(_("Move to %1"), NAMES[loc]),
+                callback = function()
+                    UIManager:close(dialog)
+                    self:moveEntry(entry, loc)
+                    UIManager:close(menu)
+                    self:showList(location)
+                end,
+            }})
+        end
+    end
+    if Sync.fileExists(entry.file) then
+        table.insert(buttons, {{
+            text = _("Delete local copy"),
+            callback = function()
+                UIManager:close(dialog)
+                require("apps/filemanager/filemanager"):deleteFile(entry.file, true)
+                entry.file = nil
+                self.lib:flush()
+                UIManager:close(menu)
+                self:showList(location)
+            end,
+        }})
+    end
+    dialog = ButtonDialog:new{ title = entry.title, buttons = buttons }
+    UIManager:show(dialog)
+end
+
+function Readwise:openEntry(entry, menu)
+    if Sync.fileExists(entry.file) then
+        if menu then UIManager:close(menu) end
+        self:openFile(entry.file)
+        return
+    end
+    NetworkMgr:runWhenOnline(function()
+        local info = InfoMessage:new{ text = T(_("Downloading…\n%1"), entry.title) }
+        UIManager:show(info)
+        UIManager:forceRePaint()
+        local path, err = self:getSync():downloadDocument(entry.id)
+        UIManager:close(info)
+        if not path then
+            local msg = err == "no_content" and _("This document has no readable content (e.g. a video).")
+                or err == "skipped" and _("PDF/EPUB downloads are turned off in Settings.")
+                or T(_("Download failed: %1"), tostring(err))
+            UIManager:show(InfoMessage:new{ text = msg })
+            return
+        end
+        if menu then UIManager:close(menu) end
+        self:openFile(path)
+    end)
+end
+
+-- Moving documents --------------------------------------------------------
+
+function Readwise:moveEntry(entry, location)
+    self.lib:queueUpdate(entry.id, { location = location })
+    entry.location = location
+    if location == "archive" and self.lib:get("delete_when_archived") and Sync.fileExists(entry.file)
+            and not (self.ui.document and self.ui.document.file == entry.file) then
+        require("apps/filemanager/filemanager"):deleteFile(entry.file, true)
+        entry.file = nil
+    end
+    self.lib:flush()
+    notify(T(_("Moved to %1"), NAMES[location]))
+    self:flushIfOnline(false)
+end
+
+function Readwise:moveCurrent(location)
+    local entry = self:currentEntry()
+    if not entry then return end
+    self:collectCurrent()
+    self.lib:queueUpdate(entry.id, { location = location })
+    entry.location = location
+    self.lib:flush()
+    notify(T(_("Moved to %1"), NAMES[location]))
+    self:flushIfOnline(false)
+end
+
+function Readwise:onReadwiseArchiveCurrent()
+    if self:currentEntry() then self:moveCurrent("archive") end
+    return true
+end
+
+-- Reader hooks ------------------------------------------------------------
+
+--- Queue progress, highlights and "finished → archive" for the open document.
+function Readwise:collectCurrent()
+    local entry = self:currentEntry()
+    if not entry then return end
+
+    local percent = self:getLastPercent()
+    -- only send progress if the reader actually moved since opening (opening alone
+    -- can round the position a little, which shouldn't overwrite Readwise's value)
+    local moved = self.opened_percent == nil or percent == nil
+        or math.abs(percent - self.opened_percent) >= 0.005
+    if percent and moved and entry.category ~= "pdf" then
+        percent = math.floor(percent * 10000 + 0.5) / 10000
+        if math.abs(percent - (entry.reading_progress or 0)) >= 0.005 then
+            self.lib:queueUpdate(entry.id, { reading_progress = percent })
+            entry.reading_progress = percent
+        end
+    end
+
+    local annotations = self.ui.annotation and self.ui.annotation.annotations
+    if annotations then
+        self:getSync():queueAnnotations(entry, annotations)
+    end
+
+    if self.lib:get("archive_when_finished") and entry.location ~= "archive" then
+        local summary = self.ui.doc_settings and self.ui.doc_settings:readSetting("summary")
+        if summary and summary.status == "complete" then
+            self.lib:queueUpdate(entry.id, { location = "archive" })
+            entry.location = "archive"
+        end
+    end
+    self.lib:flush()
+end
+
+function Readwise:pushCurrent(show_result)
+    self:collectCurrent()
+    if show_result and not NetworkMgr:isOnline() then
+        NetworkMgr:runWhenOnline(function() self:flushIfOnline(true) end)
+        return
+    end
+    self:flushIfOnline(show_result)
+end
+
+function Readwise:onReaderReady()
+    local entry = self:currentEntry()
+    if not entry then return end
+    -- baseline position, taken after any resume jump has happened
+    UIManager:scheduleIn(0.5, function()
+        if self.ui.document then self.opened_percent = self:getLastPercent() end
+    end)
+    if not entry.progress_applied then
+        entry.progress_applied = true
+        self.lib:flush()
+        local local_percent = self.ui.doc_settings and self.ui.doc_settings:readSetting("percent_finished")
+        local remote = entry.reading_progress or 0
+        if remote > 0.01 and remote < 0.99 and (not local_percent or local_percent < 0.01) then
+            UIManager:nextTick(function()
+                self.ui:handleEvent(Event:new("GotoPercent", remote * 100))
+                notify(T(_("Resumed at %1 from Readwise"), math.floor(remote * 100) .. "%"))
+            end)
+        end
+    end
+end
+
+function Readwise:onCloseDocument()
+    if not self:currentEntry() then return end
+    local ok, err = pcall(function() self:collectCurrent() end)
+    if not ok then logger.warn("Readwise: collect on close failed", err) end
+    if self.lib:get("sync_on_close") then
+        self:flushIfOnline(false)
+    end
+end
+
+return Readwise
