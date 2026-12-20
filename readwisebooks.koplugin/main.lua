@@ -93,7 +93,7 @@ local function readerFolder()
     return home .. "/Readwise"
 end
 
---- Books from KOReader's history: { md5, file, title, authors, isbns, complete, from_reader, kind }
+--- Books from KOReader's history: { md5, file, title, authors, isbns, complete, percent, from_reader, kind }
 -- From the Readwise Reader folder, only EPUBs and PDFs count (articles are left out); they're
 -- marked from_reader, so EPUBs are added to Readwise Books and PDFs synced only if already there.
 function ReadwiseBooks:localBooks()
@@ -109,9 +109,11 @@ function ReadwiseBooks:localBooks()
                 and (not from_reader or ext == "epub" or ext == "pdf")
                 and lfs.attributes(file, "mode") == "file" then
             seen[file] = true
-            local md5 = util.partialMD5(file)
+            -- KOReader's statistics use the fingerprint saved in the book's settings when it was
+            -- first opened (it stays the same if the file is replaced later)
+            local ds = DocSettings:open(file)
+            local md5 = ds:readSetting("partial_md5_checksum") or util.partialMD5(file)
             if md5 then
-                local ds = DocSettings:open(file)
                 local props = ds:readSetting("doc_props") or {}
                 local summary = ds:readSetting("summary") or {}
                 table.insert(out, {
@@ -120,6 +122,7 @@ function ReadwiseBooks:localBooks()
                     authors = props.authors and props.authors:gsub("\n", ", ") or nil,
                     isbns = Match.isbnsFrom(props.identifiers),
                     complete = summary.status == "complete",
+                    percent = ds:readSetting("percent_finished"),
                     from_reader = from_reader or nil, kind = ext,
                 })
             end

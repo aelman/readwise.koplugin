@@ -101,7 +101,7 @@ It works with the books you open in KOReader: EPUB, PDF, MOBI/AZW3 without DRM, 
 
 Notes:
 
-- A session is a stretch of reading without a break of 15 minutes or more. Sessions shorter than a minute are left out.
+- A session is a stretch of reading without a break of 15 minutes or more. Sessions shorter than a minute are left out. A session ends where you picked up next time (or, for the latest one, where the book is open now), so a quick look at the notes or the last page doesn't count as progress.
 - If Readwise recognizes a book being added as one you already have (say, under another title), it links to that one and keeps its shelf and dates.
 - Each session is sent once; the plugin remembers what it sent. If you delete a session in Readwise Books, it isn't sent again.
 - The Readwise Books API is marked experimental by Readwise, so it may change.

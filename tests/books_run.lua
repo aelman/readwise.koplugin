@@ -66,6 +66,11 @@ check(#s == 2, "sessions: split at breaks, short ones dropped (" .. #s .. ")")
 check(s[1].started_at == T0 and s[1].ended_at == T0 + 200 and s[1].read_seconds == 180 and s[1].paused_seconds == 20,
     "sessions: times and pauses")
 check(s[1].percent_at_start == 0.09 and s[1].percent_at_end == 0.12, "sessions: percent at start and end")
+-- a peek at the end before stopping: the session ends where the next one picks up
+local peek = Stats.group(rows({ {17, 0, 120, 216}, {16, 186, 120, 210}, {242, 368, 32, 244}, {21, 52552, 120, 244} }), 0.0861)
+check(#peek == 2 and peek[1].percent_at_start == 0.0741 and peek[1].percent_at_end == 0.082,
+    "sessions: a peek at the end isn't progress (" .. tostring(peek[1] and peek[1].percent_at_end) .. ")")
+check(peek[2].percent_at_end == 0.0861, "sessions: the latest ends at the book's current position")
 local back = Stats.group(rows{ {50, 0, 60}, {20, 60, 60} })
 check(back[1].percent_at_start == 0.2 and back[1].percent_at_end == 0.2, "sessions: jumping back isn't negative progress")
 local long = {}
@@ -100,7 +105,7 @@ w:close()
 local db = Stats.open(dbpath)
 check(db ~= nil and Stats.open(tmp .. "/none.sqlite3") == nil, "stats: database opened read-only, missing one is nil")
 local sb = Stats.books(db)
-check(sb.md5dune and sb.md5dune.id == 1 and sb.md5pira.title == "Piranesi", "stats: books by md5")
+check(sb.md5dune and sb.md5dune[1].id == 1 and sb.md5pira[1].title == "Piranesi", "stats: books by md5")
 check(#Stats.rows(db, 1, 0) == 4 and #Stats.rows(db, 1, T0 + 100) == 2, "stats: rows after a time")
 
 -- 6. sync
@@ -271,6 +276,16 @@ check(lb2 and lb2.id == 8 and st3.data.links.md5twin.book_id == 8, "reader: exis
 check(#fake.updates == 1 and fake.updates[1].id == 8 and fake.updates[1].status == "finished"
     and fake.updates[1].started_reading_at == "2025-01-01T00:00:00Z", "reader: existing book's shelf and date restored")
 fake.existing_id = nil
+-- two statistics records with one fingerprint: the one with the book's title is used
+w = SQ3.open(dbpath)
+w:exec([[INSERT INTO book (id, title, authors, pages, md5, last_open) VALUES
+    (10, 'Shared Book', 'A', 10, 'md5shared', 100), (11, 'Some Article', 'N/A', 10, 'md5shared', 200);]])
+w:close()
+db:close(); db = Stats.open(dbpath)
+sync = Sync:new{ api = fake, state = store(), db = db, device = device,
+    local_books = { { md5 = "md5shared", file = "/b/shared.epub", title = "Shared Book", isbns = {} } } }
+local shared = sync:books()
+check(#shared == 1 and shared[1].stats_id == 10, "stats: shared fingerprint resolved by title")
 db:close()
 
 print(failed == 0 and "ALL PASSED" or (failed .. " FAILED"))

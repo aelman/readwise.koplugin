@@ -39,13 +39,23 @@ function Sync:books()
     local stats_books = self.db and Stats.books(self.db) or {}
     local out = {}
     for _, b in ipairs(self.local_books or {}) do
-        local s = b.md5 and stats_books[b.md5]
+        local s
+        -- the record with this fingerprint; if several, the one with the book's title,
+        -- else the one opened last
+        for _, rec in ipairs(b.md5 and stats_books[b.md5] or {}) do
+            local title_match = b.title and rec.title == b.title
+            if not s or (title_match and s.title ~= b.title)
+                    or ((title_match or s.title ~= b.title) and rec.last_open > s.last_open) then
+                s = rec
+            end
+        end
         if s then
             local authors = b.authors
             if (not authors or authors == "") and s.authors ~= "N/A" then authors = s.authors end
             table.insert(out, { md5 = b.md5, file = b.file, stats_id = s.id,
                 title = (b.title and b.title ~= "") and b.title or s.title, authors = authors,
-                isbns = b.isbns or {}, complete = b.complete, from_reader = b.from_reader, kind = b.kind })
+                isbns = b.isbns or {}, complete = b.complete, from_reader = b.from_reader, kind = b.kind,
+                percent = b.percent })
         end
     end
     table.sort(out, function(a, b) return (a.title or ""):lower() < (b.title or ""):lower() end)
@@ -56,7 +66,7 @@ end
 function Sync:pending(book)
     if not self.db then return {} end
     local after = math.max(self:get("since") or 0, self:get("sent")[book.md5] or 0)
-    local sessions = Stats.group(Stats.rows(self.db, book.stats_id, after))
+    local sessions = Stats.group(Stats.rows(self.db, book.stats_id, after), book.percent)
     -- skip any that overlap one already sent (a session still going on when it was sent)
     local out = {}
     for _, s in ipairs(sessions) do

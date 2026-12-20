@@ -12,10 +12,15 @@ Stats.GAP = 15 * 60          -- a break this long starts a new session
 Stats.MIN_SECONDS = 60       -- shorter sessions are ignored (a quick look)
 Stats.MAX_LENGTH = 24 * 3600 -- the API's limit for one session
 
+local function round4(v) return math.floor(math.max(0, math.min(1, v)) * 10000 + 0.5) / 10000 end
+
 --- Group page rows (sorted by start_time) into sessions.
+-- Where a session ended is where the next one picks up (the last page viewed can be a peek at
+-- the notes or the end); for the latest session it's `current_percent`, the book's position now.
 -- @param rows { {page, start_time, duration, total_pages}, ... }
+-- @param current_percent optional, 0..1
 -- @return { {started_at, ended_at, read_seconds, percent_at_start, percent_at_end}, ... }
-function Stats.group(rows)
+function Stats.group(rows, current_percent)
     local sessions, cur = {}, nil
     local function close()
         if cur and cur.read_seconds >= Stats.MIN_SECONDS then table.insert(sessions, cur) end
@@ -23,9 +28,7 @@ function Stats.group(rows)
     end
     local function pct(page, total)
         if not total or total <= 0 then return nil end
-        local v = page / total
-        v = math.max(0, math.min(1, v))
-        return math.floor(v * 10000 + 0.5) / 10000
+        return round4(page / total)
     end
     for _, r in ipairs(rows) do
         local stop = r.start_time + r.duration
@@ -41,7 +44,13 @@ function Stats.group(rows)
         cur.percent_at_end = pct(r.page, r.total_pages)
     end
     close()
-    for _, s in ipairs(sessions) do
+    for i, s in ipairs(sessions) do
+        local nxt = sessions[i + 1]
+        if nxt and nxt.percent_at_start then
+            s.percent_at_end = nxt.percent_at_start
+        elseif not nxt and type(current_percent) == "number" then
+            s.percent_at_end = round4(current_percent)
+        end
         s.paused_seconds = math.max(0, (s.ended_at - s.started_at) - s.read_seconds)
         if s.percent_at_start and s.percent_at_end and s.percent_at_start > s.percent_at_end then
             s.percent_at_start = s.percent_at_end -- jumped back: count it as no progress
@@ -60,15 +69,17 @@ function Stats.open(path)
     return db
 end
 
---- Books in the database: { [md5] = { id, title, authors, pages, last_open } }
+--- Books in the database by fingerprint: { [md5] = { {id, title, authors, pages, last_open}, ... } }
+-- (rarely, two records share a fingerprint)
 function Stats.books(db)
     local out = {}
     local stmt = db:prepare("SELECT id, title, authors, pages, md5, last_open FROM book")
     for row in stmt:rows() do
         local md5 = row[5]
         if md5 and md5 ~= "" then
-            out[md5] = { id = tonumber(row[1]), title = row[2], authors = row[3],
-                pages = tonumber(row[4]), md5 = md5, last_open = tonumber(row[6]) }
+            out[md5] = out[md5] or {}
+            table.insert(out[md5], { id = tonumber(row[1]), title = row[2], authors = row[3],
+                pages = tonumber(row[4]), md5 = md5, last_open = tonumber(row[6]) or 0 })
         end
     end
     stmt:close()
