@@ -6,6 +6,7 @@ Has no UI code, so it can be tested outside KOReader.
 ]]
 
 local Html = require("readwisehtml")
+local Images = require("readwiseimages")
 local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
 
@@ -74,7 +75,32 @@ end
 
 --- Write a document (from an API result that includes content) to disk.
 -- @return path or nil, err
-function Sync:writeDocument(entry, api_doc)
+--- Should this document's images be downloaded?
+function Sync:wantImages(entry)
+    if not self.lib:get("images") then return false end
+    if entry.category == "email" then return self.lib:get("images_email") == true end
+    return true
+end
+
+--- Delete a document's local file and images.
+function Sync:removeLocal(entry)
+    if entry.file then self.delete_file(entry.file) end
+    Images.remove(self.lib:getDirectory(), entry.id)
+    entry.file = nil
+    entry.images = nil
+end
+
+local function writeFile(path, data)
+    local fh = io.open(path, "wb")
+    if not fh then return false end
+    fh:write(data)
+    fh:close()
+    return true
+end
+
+--- Save one document's file.
+-- @param opts { image_deadline = os.time() after which no more images are fetched }
+function Sync:writeDocument(entry, api_doc, opts)
     local dir = self.lib:getDirectory()
     local ok, err = mkdirp(dir)
     if not ok then return nil, "mkdir failed: " .. tostring(err) end
@@ -95,12 +121,33 @@ function Sync:writeDocument(entry, api_doc)
     if type(html) ~= "string" or html == "" then
         return nil, "no_content"
     end
-    local path = dir .. "/" .. base .. ".html"
-    local fh = io.open(path, "wb")
-    if not fh then return nil, "cannot write " .. path end
-    fh:write(Html.build(entry, html))
-    fh:close()
+    -- rewriting an existing article (e.g. to add images): keep its file name
+    local path = (fileExists(entry.file) and entry.file:match("%.html$")) and entry.file or (dir .. "/" .. base .. ".html")
+    local images
+    local want = self:wantImages(entry)
+    if want then
+        local idir = Images.dirFor(dir, entry.id)
+        Images.remove(dir, entry.id)
+        images = function(content)
+            mkdirp(dir .. "/" .. Images.FOLDER)
+            mkdirp(idir)
+            local out, stats = Images.localize(content, {
+                dir = idir,
+                rel = Images.FOLDER .. "/" .. tostring(entry.id) .. "/",
+                fetch = function(url, max_bytes)
+                    return self.api.fetchBytes and self.api.fetchBytes(url, max_bytes)
+                end,
+                write = writeFile,
+                deadline = opts and opts.image_deadline,
+            })
+            if stats.saved == 0 then Images.remove(dir, entry.id) end
+            logger.dbg("Readwise: images for", entry.id, stats.saved, "saved", stats.skipped, "skipped", stats.failed, "failed")
+            return out
+        end
+    end
+    if not writeFile(path, Html.build(entry, html, images)) then return nil, "cannot write " .. path end
     entry.file = path
+    entry.images = want and 1 or 0
     return path
 end
 
@@ -160,8 +207,7 @@ function Sync:trimLocation(location, keep)
         if entry.location == location and not keep[id] and fileExists(entry.file)
                 and not self.is_open(entry.file) and not self.is_used(entry.file)
                 and not (entry.reading_progress and entry.reading_progress > 0.01) then
-            self.delete_file(entry.file)
-            entry.file = nil
+            self:removeLocal(entry)
             removed = removed + 1
         end
     end
@@ -280,6 +326,10 @@ function Sync:syncAll(progress)
     if qerr == "network_error" then return nil, qerr end
 
     local started = isoNow()
+    -- adding images to articles already on the device is limited per sync; new
+    -- downloads always get theirs
+    local backfill_until = os.time() + (self.backfill_seconds or 300)
+    stats.images = 0
     local last_sync = self.lib:get("last_sync")
 
     -- 1. Download new/updated documents for each wanted location
@@ -321,6 +371,16 @@ function Sync:syncAll(progress)
                                 stats.failed = stats.failed + 1
                                 logger.warn("Readwise: could not save", entry.id, werr)
                             end
+                        elseif self:wantImages(entry) and entry.images ~= 1 and entry.file:match("%.html$")
+                                and os.time() < backfill_until
+                                and not self.is_open(entry.file) and not self.is_used(entry.file) then
+                            -- downloaded before images were on, and not opened yet: rewrite with images
+                            if progress(string.format("%s: adding images\n%s", name, entry.title)) == false then
+                                return false
+                            end
+                            if self:writeDocument(entry, doc, { image_deadline = backfill_until }) then
+                                stats.images = stats.images + 1
+                            end
                         end
                     end
                 end
@@ -333,6 +393,28 @@ function Sync:syncAll(progress)
             end
         end
     end
+
+    -- 1b. Articles kept on the device but not in the lists above (older ones you've
+    -- started): fetch them one by one to add images, while there's time left
+    for _, entry in pairs(self.lib:allDocs()) do
+        if os.time() >= backfill_until then break end
+        if entry.images ~= 1 and self:isWanted(entry.location) and fileExists(entry.file)
+                and entry.file:match("%.html$") and self:wantImages(entry)
+                and not self.is_open(entry.file) and not self.is_used(entry.file) then
+            if progress(string.format("Adding images\n%s", entry.title)) == false then return nil, "aborted" end
+            local ok, doc = self.api:getDocument(entry.id)
+            if ok and type(doc) == "table" then
+                self.lib:upsertFromApi(doc)
+                if self:writeDocument(entry, doc, { image_deadline = backfill_until }) then
+                    stats.images = stats.images + 1
+                end
+            else
+                entry.images = 0 -- try again next sync
+                if doc == "network_error" then break end
+            end
+        end
+    end
+    self.lib:flush()
 
     -- 2. Documents that moved out of the wanted locations (e.g. archived elsewhere)
     if last_sync then
@@ -349,8 +431,7 @@ function Sync:syncAll(progress)
     for id, entry in pairs(self.lib:allDocs()) do
         if entry.location and not self:isWanted(entry.location) and fileExists(entry.file)
                 and self.lib:get("delete_when_archived") and not self.is_open(entry.file) then
-            self.delete_file(entry.file)
-            entry.file = nil
+            self:removeLocal(entry)
             stats.removed = stats.removed + 1
         end
         -- forget documents that are neither on disk nor in a wanted location

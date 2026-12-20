@@ -24,19 +24,27 @@ figure { margin: 0.5em 0; }
 ]]
 
 --- Remove elements that are useless or harmful on an e-reader.
-local function clean(html)
+-- @param keep_images keep <img> tags (they are localized afterwards); otherwise drop them,
+-- because the renderer can't load remote images and would show empty boxes
+local function clean(html, keep_images)
     html = html:gsub("<[sS][cC][rR][iI][pP][tT].-</[sS][cC][rR][iI][pP][tT]%s*>", "")
     html = html:gsub("<[sS][tT][yY][lL][eE].-</[sS][tT][yY][lL][eE]%s*>", "")
     html = html:gsub("<[iI][fF][rR][aA][mM][eE].-</[iI][fF][rR][aA][mM][eE]%s*>", "")
-    -- remote images can't be loaded by the renderer; drop them to avoid empty boxes
-    html = html:gsub("<[iI][mM][gG][^>]*>", "")
+    if not keep_images then
+        html = html:gsub("<[iI][mM][gG][^>]*>", "")
+        html = html:gsub("<[sS][oO][uU][rR][cC][eE][^>]*>", "")
+    end
     -- Reader sometimes returns a full document; keep only the body
     local body = html:match("<[bB][oO][dD][yY][^>]*>(.*)</[bB][oO][dD][yY]>")
     return body or html
 end
 Html.clean = clean
 
-function Html.build(entry, html_content)
+--- Build the article page.
+-- @param images optional function(cleaned_html) -> html with local images; without it images are removed
+function Html.build(entry, html_content, images)
+    local content = clean(html_content, images ~= nil)
+    if images then content = images(content) end
     local meta = {}
     if entry.author and entry.author ~= "" then table.insert(meta, escape(entry.author)) end
     if entry.site_name and entry.site_name ~= "" and entry.site_name ~= entry.author then
@@ -55,7 +63,7 @@ function Html.build(entry, html_content)
         '<style type="text/css">', CSS, '</style>\n</head>\n<body>\n',
         '<h1 class="rw-title">', escape(entry.title), '</h1>\n',
         #meta > 0 and ('<p class="rw-meta">' .. table.concat(meta, " · ") .. '</p>\n') or "",
-        '<div class="rw-content">\n', clean(html_content), '\n</div>\n',
+        '<div class="rw-content">\n', content, '\n</div>\n',
         source and ('<p class="rw-source">Source: ' .. escape(source) .. '</p>\n') or "",
         '</body>\n</html>\n',
     }

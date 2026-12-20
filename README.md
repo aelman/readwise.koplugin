@@ -1,10 +1,11 @@
 # Readwise Reader for KOReader
 
-A KOReader plugin that puts your [Readwise Reader](https://readwise.io/read) library on a jailbroken Kindle (or any device running KOReader). It does four things:
+A KOReader plugin that puts your [Readwise Reader](https://readwise.io/read) library on a jailbroken Kindle (or any device running KOReader). It does these things:
 
-- **Downloads** documents from Inbox / Later / Shortlist (and Archive, if you turn it on) for offline reading. Articles become clean HTML files. PDFs and EPUBs are downloaded as the original files.
+- **Downloads** documents from Inbox / Later / Shortlist (and Archive, if you turn it on) for offline reading. Articles become clean HTML files with their images. PDFs and EPUBs are downloaded as the original files.
 - **Archives or moves** documents in Readwise from the Kindle.
 - **Syncs reading progress** both ways. When you open an article, it resumes where you left off in Reader. When you close it, your Kindle position is sent back.
+- **Adds KOReader collections** for each location ("Readwise · Later") and each Readwise tag ("Readwise · #news"), kept in the same order as Readwise.
 - **Sends highlights and notes** you make in KOReader to Readwise. They're attached to the Reader document when the text matches exactly; otherwise they go in as normal Readwise highlights.
 
 Anything you do offline is queued and sent the next time you're online.
@@ -61,15 +62,20 @@ For example, a two-finger swipe down for **Readwise: browse Later** opens your L
 - **Archive in Readwise when marked finished**: on by default. When you mark a document "Finished" (at the end of the book, or from the book status screen), it's archived in Readwise.
 - **Delete local copy when archived**: on by default. Archived documents are removed from the Kindle on the next sync. The open document is never deleted.
 - **Send progress and highlights on close**: on by default. If Wi-Fi is already on, changes are sent when you close a document; otherwise they wait for the next sync.
+- **Images › Download images**: on by default. Images are saved next to the articles in a hidden `.images` folder. Articles already on the Kindle get their images at the next sync, unless you've opened them in KOReader (rewriting them would move your highlights and position). Adding images to existing articles is limited to 5 minutes per sync; the rest are done at the following sync.
+- **Images › Also in emails and newsletters**: off by default. Newsletter images often include trackers that tell the sender when you opened the email, so they're only downloaded if you turn this on.
+- **KOReader collections**: a collection for each location and for each tag, both on by default. Open them from the top menu › ☰ › **Collections**. They're updated after every sync and every archive or move. Collections you made yourself are never changed, and turning these options off removes the plugin's collections.
 - **Download folder**: defaults to `<home folder>/Readwise`.
 - **Re-download everything on next sync**: makes the next sync check every document again.
 
 ## Notes and limits
 
-- Images are removed from articles. KOReader can't load remote images, and they'd show up as empty boxes.
+- Images: at most 60 images and 10 MB per article, 3 MB per image, and 4.5 megapixels per image, so the Kindle can open them. Icons and tracking pixels are skipped. Images that can't be downloaded are left out.
+- Collections can't mirror Reader's Home screen sections: the Readwise API doesn't expose saved views or the Home screen layout. Tags are the closest thing, so if a Home section is based on a tag, its "#tag" collection holds the same documents.
+- Readwise tags are case-sensitive, so "AI" and "ai" become two collections.
 - Readwise doesn't accept progress for PDFs, so PDF progress stays on the device.
 - Videos, and other items with no text, can't be downloaded.
-- Readwise allows about 20 list requests a minute. If you hit that limit, the plugin waits and retries, so a sync with "All" documents per location (or Archive on) can take a long time. A library of about 2,000 documents is roughly 130 MB as HTML.
+- Readwise allows about 20 list requests a minute. If you hit that limit, the plugin waits and retries, so a sync with "All" documents per location (or Archive on) can take a long time. A library of about 2,000 documents is roughly 130 MB as HTML, plus images (about 1 MB per article).
 - Highlights are sent once. Editing a highlight's note after it has been sent doesn't update it in Readwise.
 - Settings, the document index and the offline queue are stored in `koreader/settings/readwise.lua`.
 
@@ -82,6 +88,8 @@ For example, a two-finger swipe down for **Readwise: browse Later** opens your L
 | `readwiseapi.lua` | Readwise Reader v3 / Readwise v2 HTTP client with rate-limit retry |
 | `readwiselibrary.lua` | Persistent settings, document index and queue |
 | `readwisehtml.lua` | Builds clean HTML files from Reader content |
+| `readwiseimages.lua` | Downloads article images and points the HTML at the local copies |
+| `readwisecollections.lua` | Keeps the "Readwise · …" KOReader collections up to date |
 
 ## Development
 

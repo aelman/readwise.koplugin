@@ -20,6 +20,15 @@ package.preload["libs/libkoreader-lfs"] = function()
             return nil
         end,
         mkdir = function(path) return os.execute('mkdir "' .. path .. '"') == 0 or true end,
+        rmdir = function(path) return os.execute('rmdir "' .. path .. '"') == 0 or true end,
+        dir = function(path)
+            local p = io.popen('ls -a "' .. path .. '"')
+            local names = {}
+            for line in p:lines() do names[#names + 1] = line end
+            p:close()
+            local i = 0
+            return function() i = i + 1 return names[i] end
+        end,
     }
 end
 package.preload["datastorage"] = function()
@@ -217,6 +226,173 @@ check(#Html.safeName(string.rep("é", 60), 81) <= 81 and Html.safeName(string.re
 check(Html.safeName("...") == "Untitled", "empty title fallback")
 check(require("readwiseapi").buildQuery({ location = "new", updatedAfter = "2026-01-01T00:00:00Z", withHtmlContent = true })
     == "?location=new&updatedAfter=2026-01-01T00%3A00%3A00Z&withHtmlContent=true", "query string encoding")
+
+-- 10. images
+local Images = require("readwiseimages")
+local function png(w, h) -- just enough of a PNG for sniffing
+    local function be32(n) return string.char(math.floor(n / 16777216) % 256, math.floor(n / 65536) % 256, math.floor(n / 256) % 256, n % 256) end
+    return "\137PNG\r\n\26\n" .. be32(13) .. "IHDR" .. be32(w) .. be32(h) .. string.rep("x", 100)
+end
+local function jpg(w, h)
+    return "\255\216" .. "\255\224\0\16" .. string.rep("j", 14) .. "\255\192\0\17\8" .. string.char(math.floor(h / 256), h % 256, math.floor(w / 256), w % 256) .. string.rep("z", 50)
+end
+local gif1 = "GIF89a\1\0\1\0" .. string.rep("g", 20)
+local webpx = "RIFF\0\0\0\0WEBPVP8X\10\0\0\0\0\0\0\0" .. string.char(0x1F, 0x03, 0, 0x57, 0x02, 0) .. string.rep("w", 20) -- 800x600
+
+check(select(1, Images.sniff(png(640, 480))) == "png" and select(2, Images.sniff(png(640, 480))) == 640, "sniff png size")
+local e, w, h = Images.sniff(jpg(1200, 800)); check(e == "jpg" and w == 1200 and h == 800, "sniff jpeg size " .. tostring(w) .. "x" .. tostring(h))
+e, w, h = Images.sniff(gif1); check(e == "gif" and w == 1 and h == 1, "sniff gif size")
+e, w, h = Images.sniff(webpx); check(e == "webp" and w == 800 and h == 600, "sniff webp size " .. tostring(w) .. "x" .. tostring(h))
+check(Images.sniff("<html>not an image</html>") == nil, "sniff rejects html")
+check(Images.pickUrl(' src="https://a.com/x.jpg?a=1&amp;b=2"') == "https://a.com/x.jpg?a=1&b=2", "pickUrl decodes entities")
+check(Images.pickUrl(' src="data:image/gif;base64,AAA" data-src="//cdn.com/y.png"') == "https://cdn.com/y.png", "pickUrl lazy-load data-src")
+check(Images.pickUrl(" srcset='https://c.com/s.jpg 400w, https://c.com/m.jpg 1200w, https://c.com/l.jpg 3000w'") == "https://c.com/m.jpg", "pickUrl srcset largest <= 1600w")
+check(Images.pickUrl(' src="x.jpg"') == nil, "pickUrl ignores relative URLs")
+
+local remote = {
+    ["https://img.com/big.png"] = png(1000, 700),
+    ["https://img.com/pixel.gif"] = gif1,
+    ["https://img.com/photo.jpg"] = jpg(1600, 1000),
+    ["https://img.com/huge.jpg"] = jpg(6000, 4000),
+    ["https://img.com/page.html"] = "<html><body>nope</body></html>",
+}
+local fetched = {}
+api.fetchBytes = function(url, max)
+    fetched[#fetched + 1] = url
+    local d = remote[url]
+    if d and #d > max then return nil, "too_big" end
+    return d, d and nil or "http_404"
+end
+local idir = TMP .. "/imgtest"
+os.execute('rm -rf "' .. idir .. '"; mkdir -p "' .. idir .. '"')
+local function writeFile(path, data) local f = io.open(path, "wb"); f:write(data); f:close(); return true end
+local out, st = Images.localize(table.concat({
+    '<p>a</p><img src="https://img.com/big.png" alt="A &quot;chart&quot;">',
+    '<img src="https://img.com/big.png">',                    -- same image again
+    '<img src="https://img.com/pixel.gif">',                  -- tracking pixel
+    '<img src="https://img.com/icon.png" width="32" height="32">', -- icon by attribute, not fetched
+    '<img src="https://img.com/huge.jpg">',                   -- too many pixels
+    '<img src="https://img.com/missing.jpg">',                -- 404
+    '<img src="https://img.com/page.html">',                  -- not an image
+    '<picture><source srcset="https://img.com/s.webp"><img src="https://img.com/photo.jpg"></picture>',
+}), { dir = idir, rel = ".images/X/", fetch = api.fetchBytes, write = writeFile })
+check(st.saved == 2, "localize: 2 images saved (got " .. st.saved .. ")")
+check(select(2, out:gsub('<img src="%.images/X/1%.png"', "")) == 2, "localize: duplicate image reuses one file")
+check(out:find('alt="A &quot;chart&quot;"', 1, true) ~= nil, "localize: alt text kept")
+check(out:find('src=".images/X/2.jpg"', 1, true) ~= nil and not out:find("<source"), "localize: <picture> reduced to its <img>")
+check(not out:find("img.com"), "localize: no remote URLs left")
+local icon_fetched = false
+for _, u in ipairs(fetched) do if u:find("icon") then icon_fetched = true end end
+check(not icon_fetched, "localize: small icons skipped without downloading")
+check(io.open(idir .. "/1.png") ~= nil and io.open(idir .. "/3.gif") == nil, "localize: files written, pixel not saved")
+-- per-article size cap
+local save_total = Images.MAX_TOTAL
+Images.MAX_TOTAL = #png(1000, 700) + 10
+out, st = Images.localize('<img src="https://img.com/big.png"><img src="https://img.com/photo.jpg">',
+    { dir = idir, rel = "r/", fetch = api.fetchBytes, write = writeFile })
+check(st.saved == 1, "localize: stops at the per-article size limit")
+Images.MAX_TOTAL = save_total
+
+-- images through a sync: article gets them, email doesn't (default), removal deletes the folder
+lib:set("max_per_location", 0)
+lib:set("last_sync", nil)
+table.insert(server.docs, { id = "01IMGAAAAAAAAAAAAAAAAAAAA1", title = "Pictures", location = "new", category = "article",
+    html_content = '<p>x</p><img src="https://img.com/photo.jpg">', saved_at = "2026-12-10", parent_id = NULL,
+    tags = { news = { name = "news", type = "manual" }, ai = { name = "AI", type = "manual" } } })
+table.insert(server.docs, { id = "01IMGAAAAAAAAAAAAAAAAAAAA2", title = "Newsletter", location = "new", category = "email",
+    html_content = '<p>x</p><img src="https://img.com/photo.jpg">', saved_at = "2026-12-11", parent_id = NULL,
+    tags = { news = { name = "news", type = "manual" } } })
+fetched = {}
+local isync = Sync:new(lib, api, { delete_file = function(p) os.remove(p) end })
+stats = isync:syncAll()
+local pic = lib:getDoc("01IMGAAAAAAAAAAAAAAAAAAAA1")
+local pic_html = io.open(pic.file):read("*a")
+local base = lib:getDirectory()
+check(pic_html:find('src=".images/01IMGAAAAAAAAAAAAAAAAAAAA1/1.jpg"', 1, true) and io.open(base .. "/.images/01IMGAAAAAAAAAAAAAAAAAAAA1/1.jpg") ~= nil,
+    "sync: article image saved and linked")
+local nl = lib:getDoc("01IMGAAAAAAAAAAAAAAAAAAAA2")
+check(not io.open(nl.file):read("*a"):find("<img") and #fetched == 1, "sync: email images not downloaded by default")
+check(pic.tags and pic.tags[1] == "AI" and pic.tags[2] == "news", "sync: tag names stored")
+-- back-fill: an article written without images gets them on the next sync if not opened
+local later = lib:getDoc("01AAAAAAAAAAAAAAAAAAAAAAA2")
+check(later.images == 1, "sync: articles written with images flag")
+server.docs[2].html_content = '<p>Later</p><img src="https://img.com/big.png">'
+pic.images = 0
+nl.images = 0 -- email: images not wanted, so no rewrite
+local before = io.open(pic.file):read("*a")
+lib:getDoc("01AAAAAAAAAAAAAAAAAAAAAAA2").images = 0
+local opened_path = later.file
+lib:set("max_per_location", 50) -- with a cap, every sync lists the newest documents with content
+stats = Sync:new(lib, api, { delete_file = function(p) os.remove(p) end,
+    is_used = function(p) return p == opened_path end }):syncAll()
+check(stats.images == 1, "backfill: one article rewritten (got " .. tostring(stats.images) .. ")")
+check(lib:getDoc("01AAAAAAAAAAAAAAAAAAAAAAA2").images == 0, "backfill: opened article left alone")
+check(pic.images == 1 and pic.file and io.open(pic.file):read("*a") == before, "backfill: same file name and content")
+-- an older article outside the newest N (kept because it was started) is fetched on its own
+table.insert(server.docs, { id = "01OLDAAAAAAAAAAAAAAAAAAAA1", title = "Old started", location = "new", category = "article",
+    html_content = "<p>old</p>", saved_at = "2026-01-01", reading_progress = 0.5, parent_id = NULL })
+Sync:new(lib, api, { delete_file = function(p) os.remove(p) end }):syncAll() -- downloads it (no images in it yet)
+local oldpic = lib:getDoc("01OLDAAAAAAAAAAAAAAAAAAAA1")
+server.docs[#server.docs].html_content = '<p>old</p><img src="https://img.com/photo.jpg">'
+oldpic.images = 0
+lib:set("max_per_location", 1)
+local got = {}
+local real_get = api.getDocument
+api.getDocument = function(self, id) got[id] = true return real_get(self, id) end
+stats = Sync:new(lib, api, { delete_file = function(p) os.remove(p) end }):syncAll()
+api.getDocument = real_get
+check(got["01OLDAAAAAAAAAAAAAAAAAAAA1"] and oldpic.images == 1
+    and io.open(oldpic.file):read("*a"):find(".images/01OLDAAAAAAAAAAAAAAAAAAAA1/1.jpg", 1, true) ~= nil,
+    "backfill: older started article fetched individually")
+lib:set("max_per_location", 50)
+isync:removeLocal(pic)
+check(io.open(base .. "/.images/01IMGAAAAAAAAAAAAAAAAAAAA1/1.jpg") == nil and pic.file == nil, "removeLocal deletes images too")
+
+-- 11. collections
+local Coll = require("readwisecollections")
+local rc = { coll = { favorites = {} }, coll_settings = { favorites = { order = 1 } }, writes = 0 }
+function rc:addCollection(n) self.coll_settings[n] = { order = 9 }; self.coll[n] = {} end
+function rc:removeCollection(n) self.coll[n] = nil; self.coll_settings[n] = nil end
+function rc:addItem(file, n)
+    local max = 0
+    for _, it in pairs(self.coll[n]) do if it.order > max then max = it.order end end
+    self.coll[n][file] = { file = file, order = max + 1 }
+end
+function rc:write() self.writes = self.writes + 1 end
+stats = isync:syncAll() -- re-downloads "Pictures"
+local L = Sync.LOCATIONS
+local N = Sync.LOCATION_NAMES
+check(Coll.update(lib, rc, L, N) == true and rc.writes == 1, "collections: created")
+local inbox = rc.coll["Readwise · Inbox"]
+local newest = lib:getDoc("01IMGAAAAAAAAAAAAAAAAAAAA2").file
+check(inbox and inbox[newest] and inbox[newest].order == 1, "collections: Inbox newest first")
+check(rc.coll["Readwise · #news"] and rc.coll["Readwise · #AI"], "collections: one per tag")
+check(rc.coll["Readwise · Archive"] == nil, "collections: none for empty locations")
+local function ord(n) return rc.coll_settings[n] and rc.coll_settings[n].order end
+check(ord("Readwise · Inbox") == 2 and ord("Readwise · Later") == 3 and ord("Readwise · #AI") == 4
+    and ord("Readwise · #news") == 5, "collections: after favorites, locations then tags A-Z ("
+    .. tostring(ord("Readwise · Inbox")) .. "," .. tostring(ord("Readwise · Later")) .. "," .. tostring(ord("Readwise · #AI")) .. ")")
+check(Coll.update(lib, rc, L, N) == false and rc.writes == 1, "collections: no change, no write")
+-- the user's own collection with one of our names is left alone
+rc:addCollection("Readwise · Later")
+local mine = rc.coll["Readwise · Later"]
+lib:set("managed_collections", (function() local m = lib:get("managed_collections"); m["Readwise · Later"] = nil; return m end)())
+Coll.update(lib, rc, L, N)
+check(rc.coll["Readwise · Later"] == mine and next(mine) == nil, "collections: user's same-named collection untouched")
+rc:removeCollection("Readwise · Later")
+-- tag removed in Readwise -> its collection goes
+lib:getDoc("01IMGAAAAAAAAAAAAAAAAAAAA1").tags = { "news" }
+Coll.update(lib, rc, L, N)
+check(rc.coll["Readwise · #AI"] == nil and rc.coll["Readwise · #news"] ~= nil, "collections: emptied tag collection removed")
+lib:set("tag_collections", false)
+Coll.update(lib, rc, L, N)
+check(rc.coll["Readwise · #news"] == nil and rc.coll["Readwise · Inbox"] ~= nil, "collections: tag collections off")
+lib:set("collections", false)
+Coll.update(lib, rc, L, N)
+local left = 0
+for name in pairs(rc.coll) do if name:find("^Readwise") then left = left + 1 end end
+check(left == 0 and rc.coll.favorites ~= nil, "collections: all ours removed when off, favorites kept")
+check(Coll.update(lib, {}, L, N) == nil, "collections: old KOReader API detected")
 
 print(failures == 0 and "ALL PASSED" or (failures .. " FAILED"))
 os.exit(failures == 0 and 0 or 1)

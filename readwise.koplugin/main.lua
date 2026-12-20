@@ -26,6 +26,7 @@ local T = require("ffi/util").template
 local API = require("readwiseapi")
 local Library = require("readwiselibrary")
 local Sync = require("readwisesync")
+local Collections = require("readwisecollections")
 
 local NAMES = Sync.LOCATION_NAMES
 
@@ -103,6 +104,25 @@ function Readwise:getSync()
             FileManager:deleteFile(path, true)
         end,
     })
+end
+
+--- Update the "Readwise · …" collections in KOReader. Never fails loudly.
+function Readwise:updateCollections()
+    local ok, res, err = pcall(function()
+        return Collections.update(self.lib, require("readcollection"), Sync.LOCATIONS, NAMES,
+            require("ffi/util").realpath)
+    end)
+    if not ok then
+        logger.warn("Readwise: could not update collections", res)
+    elseif res == nil then
+        logger.info("Readwise: collections not updated:", err)
+    end
+end
+
+--- Delete a document's local copy and its images.
+function Readwise:deleteLocal(entry)
+    self:getSync():removeLocal(entry)
+    self.lib:flush()
 end
 
 function Readwise:hasToken()
@@ -271,6 +291,52 @@ function Readwise:addToMainMenu(menu_items)
                         keep_menu_open = true,
                         callback = function(touchmenu) self:chooseFolder(touchmenu) end,
                     },
+                    {
+                        text = _("Images"),
+                        sub_item_table = {
+                            toggle(_("Download images"), "images"),
+                            {
+                                text = _("Also in emails and newsletters"),
+                                enabled_func = function() return self.lib:get("images") == true end,
+                                checked_func = function() return self.lib:get("images_email") == true end,
+                                callback = function()
+                                    local on = not self.lib:get("images_email")
+                                    self.lib:set("images_email", on)
+                                    if on then
+                                        UIManager:show(InfoMessage:new{
+                                            text = _("Images in newsletters often include trackers, which tell the sender when you opened it."),
+                                        })
+                                    end
+                                end,
+                            },
+                            {
+                                text = _("Added at next sync, also to unopened ones"),
+                                enabled = false,
+                            },
+                        },
+                    },
+                    {
+                        text = _("KOReader collections"),
+                        sub_item_table = {
+                            {
+                                text = _("Collection for each location"),
+                                checked_func = function() return self.lib:get("collections") == true end,
+                                callback = function()
+                                    self.lib:set("collections", not self.lib:get("collections"))
+                                    self:updateCollections()
+                                end,
+                            },
+                            {
+                                text = _("Collection for each tag"),
+                                enabled_func = function() return self.lib:get("collections") == true end,
+                                checked_func = function() return self.lib:get("tag_collections") == true end,
+                                callback = function()
+                                    self.lib:set("tag_collections", not self.lib:get("tag_collections"))
+                                    self:updateCollections()
+                                end,
+                            },
+                        },
+                    },
                     toggle(_("Download PDFs and EPUBs"), "include_pdf_epub"),
                     toggle(_("Archive in Readwise when marked finished"), "archive_when_finished"),
                     toggle(_("Delete local copy when archived"), "delete_when_archived"),
@@ -374,7 +440,9 @@ function Readwise:onReadwiseSync()
                 end
                 return
             end
+            self:updateCollections()
             local lines = { T(_("Downloaded: %1"), stats.downloaded) }
+            if (stats.images or 0) > 0 then table.insert(lines, T(_("Images added to: %1"), stats.images)) end
             if stats.sent > 0 then table.insert(lines, T(_("Changes sent: %1"), stats.sent)) end
             if stats.removed > 0 then table.insert(lines, T(_("Removed (archived): %1"), stats.removed)) end
             if (stats.trimmed or 0) > 0 then
@@ -498,9 +566,8 @@ function Readwise:showDocActions(entry, location, menu)
             text = _("Delete local copy"),
             callback = function()
                 UIManager:close(dialog)
-                require("apps/filemanager/filemanager"):deleteFile(entry.file, true)
-                entry.file = nil
-                self.lib:flush()
+                self:deleteLocal(entry)
+                self:updateCollections()
                 UIManager:close(menu)
                 self:showList(location)
             end,
@@ -529,6 +596,7 @@ function Readwise:openEntry(entry, menu)
             UIManager:show(InfoMessage:new{ text = msg })
             return
         end
+        self:updateCollections()
         if menu then UIManager:close(menu) end
         self:openFile(path)
     end)
@@ -541,10 +609,10 @@ function Readwise:moveEntry(entry, location)
     entry.location = location
     if location == "archive" and self.lib:get("delete_when_archived") and Sync.fileExists(entry.file)
             and not (self.ui.document and self.ui.document.file == entry.file) then
-        require("apps/filemanager/filemanager"):deleteFile(entry.file, true)
-        entry.file = nil
+        self:getSync():removeLocal(entry)
     end
     self.lib:flush()
+    self:updateCollections()
     notify(T(_("Moved to %1"), NAMES[location]))
     self:flushIfOnline(false)
 end
@@ -556,6 +624,7 @@ function Readwise:moveCurrent(location)
     self.lib:queueUpdate(entry.id, { location = location })
     entry.location = location
     self.lib:flush()
+    self:updateCollections()
     notify(T(_("Moved to %1"), NAMES[location]))
     self:flushIfOnline(false)
 end

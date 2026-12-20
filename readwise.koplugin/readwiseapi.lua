@@ -208,4 +208,51 @@ function API.downloadFile(url, filepath)
     return true
 end
 
+local function resolveLocation(location, base)
+    if location:match("^[hH][tT][tT][pP][sS]?://") then return location end
+    if location:sub(1, 2) == "//" then return (base:match("^(%a+):") or "https") .. ":" .. location end
+    local origin = base:match("^(%a+://[^/]+)")
+    if origin and location:sub(1, 1) == "/" then return origin .. location end
+    return nil
+end
+
+--- Download a (small) file into memory, e.g. an image. Follows up to 5 redirects.
+-- @return data | nil, err
+function API.fetchBytes(url, max_bytes)
+    for _ = 1, 6 do
+        local chunks, size, too_big = {}, 0, false
+        local sink = function(chunk)
+            if chunk then
+                size = size + #chunk
+                if size > max_bytes then
+                    too_big = true
+                    return nil, "too_big"
+                end
+                chunks[#chunks + 1] = chunk
+            end
+            return 1
+        end
+        socketutil:set_timeout(10, 30)
+        local ok, code, headers = pcall(function()
+            return socket.skip(1, http.request{
+                url = url,
+                method = "GET",
+                redirect = false,
+                headers = { ["User-Agent"] = "Mozilla/5.0 (KOReader; Readwise plugin)", ["Accept"] = "image/*" },
+                sink = sink,
+            })
+        end)
+        socketutil:reset_timeout()
+        if too_big then return nil, "too_big" end
+        if not ok or headers == nil then return nil, "network_error" end
+        if code == 200 then return table.concat(chunks) end
+        local location = (code == 301 or code == 302 or code == 303 or code == 307 or code == 308)
+            and (headers.location or headers.Location)
+        if not location then return nil, "http_" .. tostring(code) end
+        url = resolveLocation(location, url)
+        if not url then return nil, "bad_redirect" end
+    end
+    return nil, "too_many_redirects"
+end
+
 return API

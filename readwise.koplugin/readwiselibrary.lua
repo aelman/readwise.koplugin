@@ -27,6 +27,11 @@ function Library:load()
     if d.include_pdf_epub == nil then d.include_pdf_epub = true end
     -- newest N documents kept per location; 0 = all
     if d.max_per_location == nil then d.max_per_location = 100 end
+    if d.images == nil then d.images = true end
+    -- images in emails/newsletters often include trackers that tell the sender you opened it
+    if d.images_email == nil then d.images_email = false end
+    if d.collections == nil then d.collections = true end
+    if d.tag_collections == nil then d.tag_collections = true end
     return self
 end
 
@@ -94,6 +99,15 @@ function Library:upsertFromApi(api_doc)
     entry.updated_at = s(api_doc.updated_at) or entry.updated_at
     entry.saved_at = s(api_doc.saved_at) or entry.saved_at
     entry.word_count = type(api_doc.word_count) == "number" and api_doc.word_count or entry.word_count
+    if type(api_doc.tags) == "table" then
+        local tags = {}
+        for key, tag in pairs(api_doc.tags) do
+            local name = type(tag) == "table" and type(tag.name) == "string" and tag.name or key
+            if type(name) == "string" and name ~= "" then table.insert(tags, name) end
+        end
+        table.sort(tags)
+        entry.tags = tags
+    end
     if type(api_doc.reading_progress) == "number" then
         entry.reading_progress = api_doc.reading_progress
     end
