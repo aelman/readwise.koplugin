@@ -355,7 +355,9 @@ local covers = {}
 local last_info
 local cover_answer = "set"
 local csync = Sync:new(lib, api, { delete_file = function(p) os.remove(p) end,
-    set_cover = function(path, data, ext, info) covers[path] = ext; last_info = info; return cover_answer end })
+    set_cover = function(path, data, ext, info)
+        covers[path] = ext or "placeholder"; last_info = info; return cover_answer, 1000
+    end })
 local function addDoc(id, title, extra)
     local d = { id = id, title = title, location = "new", category = "article", html_content = "<p>" .. title .. "</p>",
         saved_at = "2026-12-15", parent_id = NULL, image_url = NULL }
@@ -370,21 +372,33 @@ addDoc("01CVRAAAAAAAAAAAAAAAAAAAA5", "Broken cover", { image_url = "https://img.
 stats = csync:syncAll()
 local c1, c2, c3, c4, c5 = lib:getDoc("01CVRAAAAAAAAAAAAAAAAAAAA1"), lib:getDoc("01CVRAAAAAAAAAAAAAAAAAAAA2"),
     lib:getDoc("01CVRAAAAAAAAAAAAAAAAAAAA3"), lib:getDoc("01CVRAAAAAAAAAAAAAAAAAAAA4"), lib:getDoc("01CVRAAAAAAAAAAAAAAAAAAAA5")
-check(covers[c1.file] == "jpg" and c1.cover == 2 and last_info and last_info.title == "With cover" and not last_info.replace,
-    "covers: preview image set as cover, with the title")
-check(covers[c2.file] == nil and c2.cover == 0, "covers: too-small image skipped")
-check(covers[c3.file] == nil and c3.cover == 0, "covers: no preview image")
-check(covers[c4.file] == nil and c4.cover == nil, "covers: none for emails by default")
-check(c5.cover == nil and c5.cover_tries == 1, "covers: failed download retried later")
+check(covers[c1.file] == "jpg" and c1.cover == 2, "covers: preview image set as cover")
+check(covers[c2.file] == "placeholder" and c2.cover == 3, "covers: placeholder when the image is too small")
+check(covers[c3.file] == "placeholder" and c3.cover == 3, "covers: placeholder when there's no preview image")
+check(covers[c4.file] == "placeholder" and c4.cover == 3, "covers: placeholder for emails (images off)")
+check(covers[c5.file] == "placeholder" and c5.cover == 3 and c5.cover_tries == 1,
+    "covers: placeholder while a failed download is retried")
 check(stats.covers >= 1, "covers: counted in sync stats (" .. tostring(stats.covers) .. ")")
 fetched = {}
 covers = {}
 csync:syncAll()
 local refetched = false
 for _, u in ipairs(fetched) do if u == "https://img.com/cover.jpg" then refetched = true end end
-check(not refetched and c5.cover_tries == 2, "covers: done ones not fetched again")
+check(not refetched and c5.cover_tries == 2 and covers[c5.file] == nil and covers[c3.file] == nil,
+    "covers: done ones not fetched or drawn again")
 csync:syncAll()
-check(c5.cover == 0, "covers: give up after 3 failed tries")
+check(c5.cover == 3 and c5.cover_noimage == "https://img.com/missing.jpg", "covers: give up after 3 failed tries")
+fetched = {}
+csync:syncAll()
+check(#fetched == 0, "covers: no more tries after giving up")
+-- the image shows up in Readwise later: the placeholder is replaced
+for _, d in ipairs(server.docs) do
+    if d.id == c3.id then d.image_url = "https://img.com/cover.jpg"; d.updated_at = "2026-12-31T00:00:00Z" end
+end
+covers = {}
+csync:syncAll()
+check(covers[c3.file] == "jpg" and c3.cover == 2 and last_info.ours_size == 1000 and not last_info.replace,
+    "covers: placeholder replaced once there's an image")
 -- a document that already has a custom cover keeps it
 cover_answer = "exists"
 c1.cover = nil

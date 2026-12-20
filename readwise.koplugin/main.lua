@@ -7,6 +7,7 @@ actions, reading progress and highlights back to Readwise.
 @module koplugin.readwise
 ]]
 
+local lfs = require("libs/libkoreader-lfs")
 local ButtonDialog = require("ui/widget/buttondialog")
 local ConfirmBox = require("ui/widget/confirmbox")
 local Dispatcher = require("dispatcher")
@@ -110,7 +111,8 @@ function Readwise:getSync()
 end
 
 --- Draw a book-like cover: the image on top (cropped to fill), then the site name and
--- the title. Grayscale on e-ink, color on color screens.
+-- the title. Grayscale on e-ink, color on color screens. Without image `data`, the top is a
+-- placeholder: a muted color picked from the site name, with its first letter.
 -- @return true if written to `out_path`
 function Readwise:drawCover(data, info, out_path)
     local Blitbuffer = require("ffi/blitbuffer")
@@ -119,23 +121,29 @@ function Readwise:drawCover(data, info, out_path)
     local TextWidget = require("ui/widget/textwidget")
     local Font = require("ui/font")
     local Screen = require("device").screen
-    local lfs = require("libs/libkoreader-lfs")
     local W, H, IMG_H, PAD = 480, 640, 360, 22
-    local img = RenderImage:renderImageData(data, #data, false)
-    if not img then return false end
-    local iw, ih = img:getWidth(), img:getHeight()
-    local scale = math.max(W / iw, IMG_H / ih)
-    local sw, sh = math.max(W, math.ceil(iw * scale)), math.max(IMG_H, math.ceil(ih * scale))
-    img = RenderImage:scaleBlitBuffer(img, sw, sh, true)
     local color = Screen.isColorEnabled and Screen:isColorEnabled()
-    local bb = Blitbuffer.new(W, H, color and Blitbuffer.TYPE_BBRGB24 or Blitbuffer.TYPE_BB8)
-    bb:fill(Blitbuffer.COLOR_WHITE)
-    bb:blitFrom(img, 0, 0, math.floor((sw - W) / 2), math.floor((sh - IMG_H) / 2), W, IMG_H)
-    img:free()
-    bb:paintRect(0, IMG_H, W, 3, Blitbuffer.COLOR_BLACK)
     -- Font sizes are scaled by screen DPI; undo that so covers look the same everywhere
     local dpi = Screen:scaleBySize(1000) / 1000
     local function face(file, px) return Font:getFace(file, math.max(1, math.floor(px / dpi + 0.5))) end
+    local img
+    if data then
+        img = RenderImage:renderImageData(data, #data, false)
+        if not img then return false end
+    end
+    local bb = Blitbuffer.new(W, H, color and Blitbuffer.TYPE_BBRGB24 or Blitbuffer.TYPE_BB8)
+    bb:fill(Blitbuffer.COLOR_WHITE)
+    if img then
+        local iw, ih = img:getWidth(), img:getHeight()
+        local scale = math.max(W / iw, IMG_H / ih)
+        local sw, sh = math.max(W, math.ceil(iw * scale)), math.max(IMG_H, math.ceil(ih * scale))
+        img = RenderImage:scaleBlitBuffer(img, sw, sh, true)
+        bb:blitFrom(img, 0, 0, math.floor((sw - W) / 2), math.floor((sh - IMG_H) / 2), W, IMG_H)
+        img:free()
+    else
+        self:drawPlaceholder(bb, W, IMG_H, info, color, face)
+    end
+    bb:paintRect(0, IMG_H, W, 3, Blitbuffer.COLOR_BLACK)
     local y = IMG_H + PAD
     local site = info.site or info.author
     if site and site ~= "" then
@@ -154,32 +162,75 @@ function Readwise:drawCover(data, info, out_path)
     return ok and lfs.attributes(out_path, "mode") == "file"
 end
 
---- Save a cover for `path` from image `data`, unless it already has a custom cover
--- (e.g. one you chose yourself). info.replace: replace our older plain cover.
+Readwise.PLACEHOLDER_GRAYS = { 0x30, 0x4C, 0x68, 0x3C, 0x58, 0x74, 0x44, 0x60 } -- for e-ink
+Readwise.PLACEHOLDER_COLORS = { -- muted, dark enough for a white letter
+    { 52, 78, 110 }, { 98, 58, 92 }, { 40, 96, 80 }, { 128, 70, 44 },
+    { 70, 70, 74 }, { 66, 64, 128 }, { 112, 52, 56 }, { 30, 100, 110 },
+}
+
+--- Fill the image area of a cover with a color picked from the site name and its first letter.
+function Readwise:drawPlaceholder(bb, w, h, info, color, face)
+    local Blitbuffer = require("ffi/blitbuffer")
+    local TextWidget = require("ui/widget/textwidget")
+    local name = info.site or info.author or info.title or "?"
+    if name == "" then name = info.title or "?" end
+    local hash = 0
+    for i = 1, #name do hash = (hash * 31 + name:byte(i)) % 2147483647 end
+    local pick = hash % #Readwise.PLACEHOLDER_COLORS + 1
+    if color then
+        local c = Readwise.PLACEHOLDER_COLORS[pick]
+        bb:paintRectRGB32(0, 0, w, h, Blitbuffer.ColorRGB32(c[1], c[2], c[3], 0xFF))
+    else
+        bb:paintRect(0, 0, w, h, Blitbuffer.Color8(Readwise.PLACEHOLDER_GRAYS[pick]))
+    end
+    -- the first letter (or digit) of the name, large and centered
+    local bare = name:gsub("^[Tt]he%s+", ""):gsub("^[^%w\128-\255]+", "")
+    local letter = require("util").splitToChars(bare)[1] or "?"
+    letter = letter:upper()
+    local t = TextWidget:new{ text = letter, face = face("NotoSans-Bold.ttf", 190), fgcolor = Blitbuffer.COLOR_WHITE }
+    local size = t:getSize()
+    t:paintTo(bb, math.floor((w - size.w) / 2), math.floor((h - size.h) / 2))
+    t:free()
+end
+
+--- Save a cover for `path`: image `data` (or a placeholder when nil) with the title.
+-- An existing custom cover (e.g. one you chose yourself) is kept, unless info.replace, or
+-- info.ours_size matches its size (it's the one we wrote).
+-- @return "set", size of the file written | "exists" | nil on failure
 function Readwise:setCover(path, data, ext, info)
     local DocSettings = require("docsettings")
     info = info or {}
     local existing = DocSettings:findCustomCoverFile(path)
-    if existing and not info.replace then return "exists" end
+    if existing and not (info.replace
+            or (info.ours_size and lfs.attributes(existing, "size") == info.ours_size)) then
+        return "exists"
+    end
     local dir = DocSettings:getSidecarDir(path)
     require("util").makePath(dir)
     local tmp = dir .. "/readwise-cover.png"
     local ok, drawn = pcall(self.drawCover, self, data, info, tmp)
     if not ok then logger.warn("Readwise: could not draw cover", drawn) end
-    if existing then os.remove(existing) end
+    local out
     if ok and drawn then
-        os.rename(tmp, dir .. "/cover.png")
-    else
+        if existing then os.remove(existing) end
+        out = dir .. "/cover.png"
+        os.rename(tmp, out)
+    elseif data then
         -- fall back to the plain image
         os.remove(tmp)
-        local fh = io.open(dir .. "/cover." .. ext, "wb")
+        if existing then os.remove(existing) end
+        out = dir .. "/cover." .. ext
+        local fh = io.open(out, "wb")
         if not fh then return nil end
         fh:write(data)
         fh:close()
+    else
+        os.remove(tmp)
+        return nil
     end
     Readwise.new_covers = Readwise.new_covers or {}
     table.insert(Readwise.new_covers, path)
-    return "set"
+    return "set", lfs.attributes(out, "size")
 end
 
 --- Make the file browser and collections pick up new covers.

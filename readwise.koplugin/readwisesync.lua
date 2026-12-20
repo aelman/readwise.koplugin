@@ -20,8 +20,10 @@ Sync.LOCATION_NAMES = { new = "Inbox", later = "Later", shortlist = "Shortlist",
 -- @param api  readwiseapi instance
 -- @param opts { is_open = function(path) -> bool, delete_file = function(path),
 --   is_used = function(path) -> bool,
---   set_cover = function(doc_path, data, ext, info) -> "set" | "exists" | nil (nil = failed);
---     info = { title, site, author, replace = true to replace the plain cover an older version set } }
+--   set_cover = function(doc_path, data, ext, info) -> "set", file_size | "exists" | nil (nil = failed);
+--     data = nil draws a placeholder instead of the image;
+--     info = { title, site, author, replace = replace any existing cover (ours from 1.2/1.3),
+--              ours_size = replace an existing cover only if it has this size (the one we wrote) } }
 function Sync:new(lib, api, opts)
     opts = opts or {}
     return setmetatable({
@@ -90,52 +92,86 @@ Sync.COVER_FORMATS = { jpg = true, png = true, gif = true, webp = true } -- what
 Sync.COVER_MIN_SIDE = 200
 Sync.COVER_MAX_PIXELS = 4000000
 Sync.COVER_MAX_BYTES = 2 * 1024 * 1024
--- entry.cover: nil = not tried, 0 = no usable image, 1 = plain image (v1.2.0), 2 = image with title
+-- entry.cover: nil = none yet, 0 = none (versions before 1.4), 1 = plain image (1.2),
+-- 2 = image with title, 3 = placeholder with title (no usable preview image).
+-- entry.cover_noimage: the preview image URL that turned out unusable ("" = there was none), so
+-- the placeholder stays until Readwise has a different image.
+-- entry.cover_size: size of the cover file we wrote, to tell it from one you chose later.
 Sync.COVER_VERSION = 2
+Sync.COVER_PLACEHOLDER = 3
+Sync.COVER_TRIES = 3
 
---- Does this document need a (new) cover?
-function Sync:needsCover(entry)
-    return (entry.cover == nil or (entry.cover ~= 0 and entry.cover < Sync.COVER_VERSION))
-        and fileExists(entry.file) and self:wantCover(entry)
-end
-
---- Should this document get Readwise's preview image as its KOReader cover?
+--- Should this document get a cover from us at all?
 function Sync:wantCover(entry)
     if not self.set_cover or not self.lib:get("covers") then return false end
     if entry.category == "pdf" or entry.category == "epub" then return false end -- they have their own
+    return true
+end
+
+--- May the cover use Readwise's preview image? (Email images can be trackers.)
+function Sync:wantImageCover(entry)
+    if not self:wantCover(entry) then return false end
     if entry.category == "email" then return self.lib:get("images_email") == true end
     return true
 end
 
---- Download the preview image and set it as the cover. Records the outcome in
--- entry.cover (see Sync.COVER_VERSION); a custom cover the document already has (e.g. one
--- you chose) counts as done.
--- Network failures are retried at the next syncs, up to 3 tries.
+--- Could a preview image still replace the placeholder?
+function Sync:imageCoverPossible(entry)
+    if not self:wantImageCover(entry) then return false end
+    if entry.image_url then return entry.image_url ~= entry.cover_noimage end
+    return not entry.image_url_known
+end
+
+--- Does this document need a (new) cover?
+function Sync:needsCover(entry)
+    if not (fileExists(entry.file) and self:wantCover(entry)) then return false end
+    if entry.cover == Sync.COVER_VERSION then return false end
+    if entry.cover == Sync.COVER_PLACEHOLDER then
+        return self:imageCoverPossible(entry) and entry.image_url ~= nil
+    end
+    return true -- nil, 0 (before placeholders) or 1 (plain image)
+end
+
+--- Set the cover: Readwise's preview image with the title, or a placeholder with the
+-- title when there's no usable image. Records the outcome in entry.cover; a custom cover
+-- you chose yourself is kept and counts as done.
+-- Image download failures are retried at the next syncs, up to 3 tries; meanwhile the
+-- document has the placeholder.
 -- @return true if a cover was set
 function Sync:fetchCover(entry)
-    if not entry.image_url then
-        entry.cover = 0
-        return false
+    local data, ext
+    if self:imageCoverPossible(entry) then
+        if not entry.image_url then
+            entry.cover_noimage = ""
+        else
+            data = self.api.fetchBytes and self.api.fetchBytes(entry.image_url, Sync.COVER_MAX_BYTES)
+            if not data then
+                entry.cover_tries = (entry.cover_tries or 0) + 1
+                if entry.cover_tries >= Sync.COVER_TRIES then
+                    entry.cover_noimage, entry.cover_tries = entry.image_url, nil
+                end
+            else
+                local w, h
+                ext, w, h = Images.sniff(data)
+                if not ext or not Sync.COVER_FORMATS[ext] or (w and h and (w < Sync.COVER_MIN_SIDE
+                        or h < Sync.COVER_MIN_SIDE or w * h > Sync.COVER_MAX_PIXELS)) then
+                    data, ext = nil, nil
+                    entry.cover_noimage = entry.image_url
+                end
+            end
+        end
     end
-    local data = self.api.fetchBytes and self.api.fetchBytes(entry.image_url, Sync.COVER_MAX_BYTES)
-    if not data then
-        entry.cover_tries = (entry.cover_tries or 0) + 1
-        if entry.cover_tries >= 3 then entry.cover = 0 end
-        return false
-    end
-    local ext, w, h = Images.sniff(data)
-    if not ext or not Sync.COVER_FORMATS[ext] or (w and h and (w < Sync.COVER_MIN_SIDE or h < Sync.COVER_MIN_SIDE
-            or w * h > Sync.COVER_MAX_PIXELS)) then
-        entry.cover = 0
-        return false
-    end
-    local res = self.set_cover(entry.file, data, ext, {
+    if not data and entry.cover == Sync.COVER_PLACEHOLDER then return false end -- nothing better yet
+    local res, size = self.set_cover(entry.file, data, ext, {
         title = entry.title, site = entry.site_name, author = entry.author,
-        replace = entry.cover ~= nil, -- an older plain cover of ours
+        -- replace a cover of ours: any from 1.2/1.3, or the one whose size we recorded
+        replace = entry.cover == 1 or entry.cover == Sync.COVER_VERSION,
+        ours_size = entry.cover_size,
     })
     if res == "set" or res == "exists" then
-        entry.cover = Sync.COVER_VERSION
-        entry.cover_tries = nil
+        entry.cover = res == "set" and not data and Sync.COVER_PLACEHOLDER or Sync.COVER_VERSION
+        entry.cover_size = res == "set" and size or nil
+        if data then entry.cover_tries, entry.cover_noimage = nil, nil end
         return res == "set"
     end
     return false
@@ -147,7 +183,8 @@ function Sync:removeLocal(entry)
     Images.remove(self.lib:getDirectory(), entry.id)
     entry.file = nil
     entry.images = nil
-    entry.cover = nil -- the cover lives with KOReader's data for the file, which is deleted with it
+    -- the cover lives with KOReader's data for the file, which is deleted with it
+    entry.cover, entry.cover_size, entry.cover_tries, entry.cover_noimage = nil, nil, nil, nil
 end
 
 local function writeFile(path, data)
@@ -462,8 +499,8 @@ function Sync:syncAll(progress)
         if os.time() >= backfill_until then break end
         local needs_images = entry.images ~= 1 and fileExists(entry.file) and entry.file:match("%.html$")
             and self:wantImages(entry) and not self.is_open(entry.file) and not self.is_used(entry.file)
-        local needs_cover_url = self:wantCover(entry) and entry.cover == nil and not entry.image_url_known
-            and fileExists(entry.file)
+        local needs_cover_url = self:needsCover(entry) and self:wantImageCover(entry)
+            and not entry.image_url_known
         if self:isWanted(entry.location) and (needs_images or needs_cover_url) then
             local what = needs_images and "Adding images" or "Looking up cover"
             if progress(string.format("%s\n%s", what, entry.title)) == false then return nil, "aborted" end
@@ -487,7 +524,8 @@ function Sync:syncAll(progress)
         local n = 0
         for _, entry in pairs(self.lib:allDocs()) do
             if os.time() >= cover_until then break end
-            if self:needsCover(entry) and (entry.image_url or entry.image_url_known) then
+            if self:needsCover(entry) and (entry.image_url or entry.image_url_known
+                    or not self:wantImageCover(entry)) then
                 n = n + 1
                 if n % 5 == 1 and progress(string.format("Adding covers\n%s", entry.title)) == false then
                     return nil, "aborted"
