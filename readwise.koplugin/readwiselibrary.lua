@@ -32,6 +32,7 @@ function Library:load()
     if d.images_email == nil then d.images_email = false end
     if d.collections == nil then d.collections = true end
     if d.tag_collections == nil then d.tag_collections = true end
+    if d.covers == nil then d.covers = true end
     return self
 end
 
@@ -99,6 +100,10 @@ function Library:upsertFromApi(api_doc)
     entry.updated_at = s(api_doc.updated_at) or entry.updated_at
     entry.saved_at = s(api_doc.saved_at) or entry.saved_at
     entry.word_count = type(api_doc.word_count) == "number" and api_doc.word_count or entry.word_count
+    if api_doc.image_url ~= nil then -- present in the response (a string, or JSON null)
+        entry.image_url = type(api_doc.image_url) == "string" and api_doc.image_url ~= "" and api_doc.image_url or nil
+        entry.image_url_known = true
+    end
     if type(api_doc.tags) == "table" then
         local tags = {}
         for key, tag in pairs(api_doc.tags) do

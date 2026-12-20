@@ -2,7 +2,7 @@
 
 A KOReader plugin that puts your [Readwise Reader](https://readwise.io/read) library on a jailbroken Kindle (or any device running KOReader). It does these things:
 
-- **Downloads** documents from Inbox / Later / Shortlist (and Archive, if you turn it on) for offline reading. Articles become clean HTML files with their images. PDFs and EPUBs are downloaded as the original files.
+- **Downloads** documents from Inbox / Later / Shortlist (and Archive, if you turn it on) for offline reading. Articles become clean HTML files with their images, and Readwise's preview image becomes the cover you see in the file browser. PDFs and EPUBs are downloaded as the original files.
 - **Archives or moves** documents in Readwise from the Kindle.
 - **Syncs reading progress** both ways. When you open an article, it resumes where you left off in Reader. When you close it, your Kindle position is sent back.
 - **Adds KOReader collections** for each location ("Readwise · Later") and each Readwise tag ("Readwise · #news"), kept in the same order as Readwise.
@@ -63,7 +63,8 @@ For example, a two-finger swipe down for **Readwise: browse Later** opens your L
 - **Delete local copy when archived**: on by default. Archived documents are removed from the Kindle on the next sync. The open document is never deleted.
 - **Send progress and highlights on close**: on by default. If Wi-Fi is already on, changes are sent when you close a document; otherwise they wait for the next sync.
 - **Images › Download images**: on by default. Images are saved next to the articles in a hidden `.images` folder. Articles already on the Kindle get their images at the next sync, unless you've opened them in KOReader (rewriting them would move your highlights and position). Adding images to existing articles is limited to 5 minutes per sync; the rest are done at the following sync.
-- **Images › Also in emails and newsletters**: off by default. Newsletter images often include trackers that tell the sender when you opened the email, so they're only downloaded if you turn this on.
+- **Images › Covers from Readwise**: on by default. Each article's Readwise preview image is set as its KOReader cover, shown in the file browser and collections when you use a view with covers (top menu › file cabinet › Display mode). A cover you chose yourself is never replaced, and if you remove a cover it isn't downloaded again. PDFs and EPUBs keep their own covers.
+- **Images › Also in emails and newsletters**: off by default. Newsletter images often include trackers that tell the sender when you opened the email, so they're only downloaded (images and covers) if you turn this on.
 - **KOReader collections**: a collection for each location and for each tag, both on by default. Open them from the top menu › ☰ › **Collections**. They're updated after every sync and every archive or move. Collections you made yourself are never changed, and turning these options off removes the plugin's collections.
 - **Download folder**: defaults to `<home folder>/Readwise`.
 - **Re-download everything on next sync**: makes the next sync check every document again.

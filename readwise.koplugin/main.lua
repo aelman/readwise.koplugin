@@ -103,7 +103,36 @@ function Readwise:getSync()
             local FileManager = require("apps/filemanager/filemanager")
             FileManager:deleteFile(path, true)
         end,
+        set_cover = function(path, data, ext)
+            return self:setCover(path, data, ext)
+        end,
     })
+end
+
+--- Save `data` as the KOReader cover of `path`, unless it already has a custom cover
+-- (e.g. one you chose yourself).
+function Readwise:setCover(path, data, ext)
+    local DocSettings = require("docsettings")
+    if DocSettings:findCustomCoverFile(path) then return "exists" end
+    local dir = DocSettings:getSidecarDir(path)
+    require("util").makePath(dir)
+    local fh = io.open(dir .. "/cover." .. ext, "wb")
+    if not fh then return nil end
+    fh:write(data)
+    fh:close()
+    Readwise.new_covers = Readwise.new_covers or {}
+    table.insert(Readwise.new_covers, path)
+    return "set"
+end
+
+--- Make the file browser and collections pick up new covers.
+function Readwise:announceCovers()
+    if not Readwise.new_covers then return end
+    for __, path in ipairs(Readwise.new_covers) do
+        UIManager:broadcastEvent(Event:new("InvalidateMetadataCache", path))
+    end
+    Readwise.new_covers = nil
+    UIManager:broadcastEvent(Event:new("BookMetadataChanged"))
 end
 
 --- Update the "Readwise · …" collections in KOReader. Never fails loudly.
@@ -309,6 +338,7 @@ function Readwise:addToMainMenu(menu_items)
                                     end
                                 end,
                             },
+                            toggle(_("Covers from Readwise"), "covers"),
                             {
                                 text = _("Added at next sync, also to unopened ones"),
                                 enabled = false,
@@ -441,8 +471,10 @@ function Readwise:onReadwiseSync()
                 return
             end
             self:updateCollections()
+            self:announceCovers()
             local lines = { T(_("Downloaded: %1"), stats.downloaded) }
             if (stats.images or 0) > 0 then table.insert(lines, T(_("Images added to: %1"), stats.images)) end
+            if (stats.covers or 0) > 0 then table.insert(lines, T(_("Covers added: %1"), stats.covers)) end
             if stats.sent > 0 then table.insert(lines, T(_("Changes sent: %1"), stats.sent)) end
             if stats.removed > 0 then table.insert(lines, T(_("Removed (archived): %1"), stats.removed)) end
             if (stats.trimmed or 0) > 0 then
@@ -597,6 +629,7 @@ function Readwise:openEntry(entry, menu)
             return
         end
         self:updateCollections()
+        self:announceCovers()
         if menu then UIManager:close(menu) end
         self:openFile(path)
     end)

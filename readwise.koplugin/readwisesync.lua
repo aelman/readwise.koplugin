@@ -18,7 +18,9 @@ Sync.LOCATION_NAMES = { new = "Inbox", later = "Later", shortlist = "Shortlist",
 
 -- @param lib  readwiselibrary singleton
 -- @param api  readwiseapi instance
--- @param opts { is_open = function(path) -> bool, delete_file = function(path) }
+-- @param opts { is_open = function(path) -> bool, delete_file = function(path),
+--   is_used = function(path) -> bool,
+--   set_cover = function(doc_path, data, ext) -> "set" | "exists" | nil (nil = failed) }
 function Sync:new(lib, api, opts)
     opts = opts or {}
     return setmetatable({
@@ -28,6 +30,7 @@ function Sync:new(lib, api, opts)
         -- true if the file has been opened in KOReader (has reading data/highlights)
         is_used = opts.is_used or function() return false end,
         delete_file = opts.delete_file or function(path) os.remove(path) end,
+        set_cover = opts.set_cover,
     }, self)
 end
 
@@ -82,12 +85,56 @@ function Sync:wantImages(entry)
     return true
 end
 
+Sync.COVER_FORMATS = { jpg = true, png = true, gif = true, webp = true } -- what KOReader can show as a cover
+Sync.COVER_MIN_SIDE = 200
+Sync.COVER_MAX_PIXELS = 4000000
+Sync.COVER_MAX_BYTES = 2 * 1024 * 1024
+
+--- Should this document get Readwise's preview image as its KOReader cover?
+function Sync:wantCover(entry)
+    if not self.set_cover or not self.lib:get("covers") then return false end
+    if entry.category == "pdf" or entry.category == "epub" then return false end -- they have their own
+    if entry.category == "email" then return self.lib:get("images_email") == true end
+    return true
+end
+
+--- Download the preview image and set it as the cover. Records the outcome in
+-- entry.cover: 1 = done (or the document already had a custom cover), 0 = no usable image.
+-- Network failures are retried at the next syncs, up to 3 tries.
+-- @return true if a cover was set
+function Sync:fetchCover(entry)
+    if not entry.image_url then
+        entry.cover = 0
+        return false
+    end
+    local data = self.api.fetchBytes and self.api.fetchBytes(entry.image_url, Sync.COVER_MAX_BYTES)
+    if not data then
+        entry.cover_tries = (entry.cover_tries or 0) + 1
+        if entry.cover_tries >= 3 then entry.cover = 0 end
+        return false
+    end
+    local ext, w, h = Images.sniff(data)
+    if not ext or not Sync.COVER_FORMATS[ext] or (w and h and (w < Sync.COVER_MIN_SIDE or h < Sync.COVER_MIN_SIDE
+            or w * h > Sync.COVER_MAX_PIXELS)) then
+        entry.cover = 0
+        return false
+    end
+    local res = self.set_cover(entry.file, data, ext)
+    if res == "set" or res == "exists" then
+        entry.cover = 1
+        entry.cover_tries = nil
+        return res == "set"
+    end
+    return false
+end
+
 --- Delete a document's local file and images.
 function Sync:removeLocal(entry)
     if entry.file then self.delete_file(entry.file) end
     Images.remove(self.lib:getDirectory(), entry.id)
     entry.file = nil
     entry.images = nil
+    entry.cover = nil -- the cover lives with KOReader's data for the file, which is deleted with it
 end
 
 local function writeFile(path, data)
@@ -157,6 +204,7 @@ function Sync:downloadDocument(id)
     if not ok then return nil, doc end
     local entry = self.lib:upsertFromApi(doc)
     local path, err = self:writeDocument(entry, doc)
+    if path and self:wantCover(entry) and entry.cover == nil then self:fetchCover(entry) end
     self.lib:flush()
     return path, err
 end
@@ -330,6 +378,7 @@ function Sync:syncAll(progress)
     -- downloads always get theirs
     local backfill_until = os.time() + (self.backfill_seconds or 300)
     stats.images = 0
+    stats.covers = 0
     local last_sync = self.lib:get("last_sync")
 
     -- 1. Download new/updated documents for each wanted location
@@ -398,23 +447,44 @@ function Sync:syncAll(progress)
     -- started): fetch them one by one to add images, while there's time left
     for _, entry in pairs(self.lib:allDocs()) do
         if os.time() >= backfill_until then break end
-        if entry.images ~= 1 and self:isWanted(entry.location) and fileExists(entry.file)
-                and entry.file:match("%.html$") and self:wantImages(entry)
-                and not self.is_open(entry.file) and not self.is_used(entry.file) then
-            if progress(string.format("Adding images\n%s", entry.title)) == false then return nil, "aborted" end
+        local needs_images = entry.images ~= 1 and fileExists(entry.file) and entry.file:match("%.html$")
+            and self:wantImages(entry) and not self.is_open(entry.file) and not self.is_used(entry.file)
+        local needs_cover_url = self:wantCover(entry) and entry.cover == nil and not entry.image_url_known
+            and fileExists(entry.file)
+        if self:isWanted(entry.location) and (needs_images or needs_cover_url) then
+            local what = needs_images and "Adding images" or "Looking up cover"
+            if progress(string.format("%s\n%s", what, entry.title)) == false then return nil, "aborted" end
             local ok, doc = self.api:getDocument(entry.id)
             if ok and type(doc) == "table" then
                 self.lib:upsertFromApi(doc)
-                if self:writeDocument(entry, doc, { image_deadline = backfill_until }) then
+                if needs_images and self:writeDocument(entry, doc, { image_deadline = backfill_until }) then
                     stats.images = stats.images + 1
                 end
             else
-                entry.images = 0 -- try again next sync
+                if needs_images then entry.images = 0 end -- try again next sync
                 if doc == "network_error" then break end
             end
         end
     end
     self.lib:flush()
+
+    -- 1c. Covers: Readwise's preview image for each document on the device
+    if self.set_cover and self.lib:get("covers") then
+        local cover_until = os.time() + (self.cover_seconds or 180)
+        local n = 0
+        for _, entry in pairs(self.lib:allDocs()) do
+            if os.time() >= cover_until then break end
+            if entry.cover == nil and fileExists(entry.file) and self:wantCover(entry)
+                    and (entry.image_url or entry.image_url_known) then
+                n = n + 1
+                if n % 5 == 1 and progress(string.format("Adding covers\n%s", entry.title)) == false then
+                    return nil, "aborted"
+                end
+                if self:fetchCover(entry) then stats.covers = stats.covers + 1 end
+            end
+        end
+        self.lib:flush()
+    end
 
     -- 2. Documents that moved out of the wanted locations (e.g. archived elsewhere)
     if last_sync then

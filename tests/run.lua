@@ -348,6 +348,65 @@ lib:set("max_per_location", 50)
 isync:removeLocal(pic)
 check(io.open(base .. "/.images/01IMGAAAAAAAAAAAAAAAAAAAA1/1.jpg") == nil and pic.file == nil, "removeLocal deletes images too")
 
+-- 10b. covers
+remote["https://img.com/cover.jpg"] = jpg(1200, 630)
+remote["https://img.com/tiny.png"] = png(120, 80)
+local covers = {}
+local cover_answer = "set"
+local csync = Sync:new(lib, api, { delete_file = function(p) os.remove(p) end,
+    set_cover = function(path, data, ext) covers[path] = ext; return cover_answer end })
+local function addDoc(id, title, extra)
+    local d = { id = id, title = title, location = "new", category = "article", html_content = "<p>" .. title .. "</p>",
+        saved_at = "2026-12-15", parent_id = NULL, image_url = NULL }
+    for k, v in pairs(extra or {}) do d[k] = v end
+    table.insert(server.docs, d)
+end
+addDoc("01CVRAAAAAAAAAAAAAAAAAAAA1", "With cover", { image_url = "https://img.com/cover.jpg" })
+addDoc("01CVRAAAAAAAAAAAAAAAAAAAA2", "Tiny cover", { image_url = "https://img.com/tiny.png" })
+addDoc("01CVRAAAAAAAAAAAAAAAAAAAA3", "No image")
+addDoc("01CVRAAAAAAAAAAAAAAAAAAAA4", "Email cover", { category = "email", image_url = "https://img.com/cover.jpg" })
+addDoc("01CVRAAAAAAAAAAAAAAAAAAAA5", "Broken cover", { image_url = "https://img.com/missing.jpg" })
+stats = csync:syncAll()
+local c1, c2, c3, c4, c5 = lib:getDoc("01CVRAAAAAAAAAAAAAAAAAAAA1"), lib:getDoc("01CVRAAAAAAAAAAAAAAAAAAAA2"),
+    lib:getDoc("01CVRAAAAAAAAAAAAAAAAAAAA3"), lib:getDoc("01CVRAAAAAAAAAAAAAAAAAAAA4"), lib:getDoc("01CVRAAAAAAAAAAAAAAAAAAAA5")
+check(covers[c1.file] == "jpg" and c1.cover == 1, "covers: preview image set as cover")
+check(covers[c2.file] == nil and c2.cover == 0, "covers: too-small image skipped")
+check(covers[c3.file] == nil and c3.cover == 0, "covers: no preview image")
+check(covers[c4.file] == nil and c4.cover == nil, "covers: none for emails by default")
+check(c5.cover == nil and c5.cover_tries == 1, "covers: failed download retried later")
+check(stats.covers >= 1, "covers: counted in sync stats (" .. tostring(stats.covers) .. ")")
+fetched = {}
+covers = {}
+csync:syncAll()
+local refetched = false
+for _, u in ipairs(fetched) do if u == "https://img.com/cover.jpg" then refetched = true end end
+check(not refetched and c5.cover_tries == 2, "covers: done ones not fetched again")
+csync:syncAll()
+check(c5.cover == 0, "covers: give up after 3 failed tries")
+-- a document that already has a custom cover keeps it
+cover_answer = "exists"
+c1.cover = nil
+csync:syncAll()
+check(c1.cover == 1, "covers: existing custom cover kept and recorded")
+cover_answer = "set"
+-- older entry from before covers existed: its preview image isn't known yet, so it's fetched
+c1.cover, c1.image_url, c1.image_url_known = nil, nil, nil
+c1.reading_progress = 0.3 -- started, so kept on the device when it falls outside the newest N
+for _, d in ipairs(server.docs) do if d.id == c1.id then d.reading_progress = 0.3 end end
+lib:set("max_per_location", 1)
+covers = {}
+csync:syncAll()
+check(covers[c1.file] == "jpg" and c1.cover == 1, "covers: unknown preview image looked up for older documents")
+lib:set("max_per_location", 50)
+lib:set("covers", false)
+c1.cover = nil
+covers = {}
+csync:syncAll()
+check(next(covers) == nil, "covers: setting off")
+lib:set("covers", true)
+csync:removeLocal(c1)
+check(c1.cover == nil and c1.file == nil, "covers: reset when the local copy is removed")
+
 -- 11. collections
 local Coll = require("readwisecollections")
 local rc = { coll = { favorites = {} }, coll_settings = { favorites = { order = 1 } }, writes = 0 }
@@ -364,7 +423,14 @@ local L = Sync.LOCATIONS
 local N = Sync.LOCATION_NAMES
 check(Coll.update(lib, rc, L, N) == true and rc.writes == 1, "collections: created")
 local inbox = rc.coll["Readwise · Inbox"]
-local newest = lib:getDoc("01IMGAAAAAAAAAAAAAAAAAAAA2").file
+local newest, newest_at
+for _, e in pairs(lib:allDocs()) do
+    if e.location == "new" and e.file and Sync.fileExists(e.file) and (not newest_at or (e.saved_at or "") > newest_at
+            or ((e.saved_at or "") == newest_at and e.id < newest.id)) then
+        newest, newest_at = e, e.saved_at or ""
+    end
+end
+newest = newest.file
 check(inbox and inbox[newest] and inbox[newest].order == 1, "collections: Inbox newest first")
 check(rc.coll["Readwise · #news"] and rc.coll["Readwise · #AI"], "collections: one per tag")
 check(rc.coll["Readwise · Archive"] == nil, "collections: none for empty locations")
