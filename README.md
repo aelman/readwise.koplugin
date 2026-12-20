@@ -10,13 +10,15 @@ A KOReader plugin that puts your [Readwise Reader](https://readwise.io/read) lib
 
 Anything you do offline is queued and sent the next time you're online.
 
+This repository also has a second, separate plugin, **Readwise Books** (`readwisebooks.koplugin`). It sends the reading sessions KOReader records for your *books* to [Readwise Books](#readwise-books-plugin). Install either one or both.
+
 > This is an unofficial, community plugin. It isn't made by or affiliated with Readwise. It uses Readwise's public API with your own access token.
 
 ## Install
 
 1. Download `readwise-koplugin.zip` from the [latest release](../../releases/latest) and unzip it.
 2. Connect the Kindle over USB.
-3. Copy the `readwise.koplugin` folder to `koreader/plugins/` on the Kindle, so you end up with `/mnt/us/koreader/plugins/readwise.koplugin/main.lua`.
+3. Copy the `readwise.koplugin` folder to `koreader/plugins/` on the Kindle, so you end up with `/mnt/us/koreader/plugins/readwise.koplugin/main.lua`. For the Readwise Books plugin, copy `readwisebooks.koplugin` the same way.
 4. Eject the Kindle, then restart KOReader (top menu › ⚙ Tools › Exit › Restart KOReader).
 
 ## Set up
@@ -40,18 +42,19 @@ All of these are under Tools › **Readwise Reader**:
 
 ## Quicker access
 
-**Put Readwise Reader at the top of the Tools menu.** By default KOReader adds it at the end of Tools (page 2). To move it to the top, copy the two files in [`extras/`](extras) to `koreader/settings/` on the Kindle:
+**Put Readwise Reader (and Readwise Books) at the top of the Tools menu.** By default KOReader adds them at the end of Tools (page 2). To move them to the top, copy the two files in [`extras/`](extras) to `koreader/settings/` on the Kindle:
 
 - `extras/reader_menu_order.lua` → `koreader/settings/reader_menu_order.lua` (menu while reading)
 - `extras/filemanager_menu_order.lua` → `koreader/settings/filemanager_menu_order.lua` (menu in the file browser)
 
-Then restart KOReader. These files only change the order of the Tools menu. If you already have your own menu order files, add `"readwise",` at the top of their `tools = { ... }` list instead.
+Then restart KOReader. These files only change the order of the Tools menu. If you already have your own menu order files, add `"readwise",` and `"readwisebooks",` at the top of their `tools = { ... }` list instead.
 
 **Use a gesture.** The plugin adds these actions under Settings › Taps and gestures › Gesture manager (pick a gesture, then look under General / Reader):
 
 - Readwise: sync now
 - Readwise: browse Inbox / Later / Shortlist / Archive
 - Readwise: archive current document (while reading)
+- Readwise Books: sync now (Readwise Books plugin)
 
 For example, a two-finger swipe down for **Readwise: browse Later** opens your Later list from anywhere. To put several on one gesture, choose them together and turn on "Show as quick menu".
 
@@ -80,6 +83,28 @@ For example, a two-finger swipe down for **Readwise: browse Later** opens your L
 - Highlights are sent once. Editing a highlight's note after it has been sent doesn't update it in Readwise.
 - Settings, the document index and the offline queue are stored in `koreader/settings/readwise.lua`.
 
+## Readwise Books plugin
+
+`readwisebooks.koplugin` sends your reading in KOReader to [Readwise Books](https://readwise.io/books): each reading session (when you read, for how long, and from what % to what %), so your progress, stats and reading streaks there include what you read on the Kindle. It also moves a book to **Currently reading** when you start it and to **Finished** when you mark it finished in KOReader (book status › Finished).
+
+It works with the books you open in KOReader: EPUB, PDF, MOBI/AZW3 without DRM, and so on. KOReader can't open Kindle Store books (they're DRM-protected), so reading in Amazon's own reader isn't covered here. Readwise Books can import that from Kindle itself. Articles and documents from Readwise Reader (the `Readwise` folder) are left out too: their progress goes to Reader through the other plugin.
+
+**Needs:** KOReader's **Reading statistics** plugin turned on (it is by default), since that's where the reading times come from, and a Readwise account with Readwise Books.
+
+**Set up:** if the Readwise Reader plugin already has your access token, there's nothing to do. Otherwise go to **Tools › Readwise Books › Settings › Set access token**.
+
+**Use:** **Tools › Readwise Books**:
+
+- **Sync now** sends new reading sessions. The first time, it asks whether to send your earlier reading history from KOReader's statistics too, or only sessions from now on.
+- **Match books** lists your books in KOReader and whether each is matched to a book in your Readwise Books library. Books are matched automatically by ISBN (from the EPUB's metadata) or by exact title and author. For a book that isn't matched, tap it to choose the right book from your library, add it to Readwise Books, or not sync it at all. Books are never added to your library unless you choose to.
+- **Settings:** moving books between shelves (on by default), syncing right after you close a book when Wi-Fi is on (on by default), and the access token.
+
+Notes:
+
+- A session is a stretch of reading without a break of 15 minutes or more. Sessions shorter than a minute are left out.
+- Each session is sent once; the plugin remembers what it sent. If you delete a session in Readwise Books, it isn't sent again.
+- The Readwise Books API is marked experimental by Readwise, so it may change.
+
 ## Files
 
 | File | Purpose |
@@ -92,6 +117,16 @@ For example, a two-finger swipe down for **Readwise: browse Later** opens your L
 | `readwiseimages.lua` | Downloads article images and points the HTML at the local copies |
 | `readwisecollections.lua` | Keeps the "Readwise · …" KOReader collections up to date |
 
+Readwise Books plugin (`readwisebooks.koplugin/`):
+
+| File | Purpose |
+|---|---|
+| `main.lua` | Menus, matching screen, finding books in KOReader's history |
+| `bookssync.lua` | Sync: matching, sending sessions, shelf changes (no UI code) |
+| `booksstats.lua` | Reads KOReader's reading statistics and groups them into sessions |
+| `booksmatch.lua` | ISBN checks and title/author matching |
+| `booksapi.lua` | Readwise Books v1 HTTP client with rate-limit retry |
+
 ## Development
 
 The sync engine, API client and storage have no UI code, so they can be tested off-device with plain LuaJIT:
@@ -101,6 +136,12 @@ luajit tests/run.lua readwise.koplugin /tmp/readwise-test-out
 ```
 
 The tests use a fake Readwise server; they don't need a token or network access.
+
+The Readwise Books tests read a real SQLite statistics database, so run them with KOReader's own LuaJIT, from its folder (on a Mac, `KOReader.app/Contents/koreader`):
+
+```bash
+./luajit /path/to/repo/tests/books_run.lua /path/to/repo/readwisebooks.koplugin /tmp/readwisebooks-test
+```
 
 ## License
 

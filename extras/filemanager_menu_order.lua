@@ -1,9 +1,10 @@
--- Copy to koreader/settings/filemanager_menu_order.lua to put Readwise Reader first in the Tools menu.
+-- Copy to koreader/settings/filemanager_menu_order.lua to put Readwise Reader and Readwise Books first in the Tools menu.
 -- This replaces KOReader's built-in order for the Tools menu only; other menus are unchanged.
 -- Plugins not listed here still appear (KOReader adds them automatically).
 return {
     tools = {
         "readwise",
+        "readwisebooks",
         "----------------------------",
         "read_timer",
         "calibre",
