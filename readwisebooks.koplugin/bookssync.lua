@@ -31,7 +31,7 @@ Sync.iso = iso
 --- @param opts { api, state, db (statistics db or nil), local_books = list of
 --   { md5, file, title, authors, isbns, complete }, device = { type, vendor, model }, now,
 --   upload = true to upload EPUBs, check_epub = function(file) -> "ok"|"locked"|"unreadable",
---   sleep = function(seconds) }
+--   sleep = function(seconds), recheck = true to look at file positions already dealt with }
 function Sync:new(opts)
     local o = setmetatable({}, self)
     for k, v in pairs(opts) do o[k] = v end
@@ -334,7 +334,9 @@ function Sync:readerDoc(b)
         if doc then return true, doc end
         ids[b.md5] = nil -- deleted: look for another
     end
-    if self.api.quick then return false, "not_looked_up" end
+    -- a quick sync searches only for a file that's known to be there
+    local up = self:get("uploads")[b.md5]
+    if self.api.quick and not (up and (up.state == "done" or up.state == "have")) then return false, "not_looked_up" end
     if not self.reader_epubs then
         local ok, list = self.api:listReaderEpubs()
         if not ok then return false, list end
@@ -353,18 +355,24 @@ end
 
 --- Readwise Books keeps a book's progress apart from the position in its uploaded file, and
 -- the apps open the book at the latter: bring it to the position this device sent.
--- Trouble here is only logged; it's tried again at the next sync.
+-- Trouble here is only logged; it's tried again at the next sync. With `recheck`, positions
+-- set before are looked at too: an app that still had the old one may have put it back.
+-- @return true if it was set
 function Sync:syncFilePosition(b)
     -- the Readwise Reader plugin sends the positions of its own documents
     if b.kind ~= "epub" or b.from_reader then return end
     local position, handled = self:get("positions")[b.md5], self:get("file_positions")
     local before = handled[b.md5]
-    if type(position) ~= "number" or position <= 0.01 or position == before then return end
+    if type(position) ~= "number" or position <= 0.01 then return end
+    if position == before and not (self.recheck and (b.last_open or 0) > self.now - Sync.UPLOAD_DAYS * 86400) then
+        return
+    end
     local ok, doc = self:readerDoc(b)
     if not ok then
         if doc ~= "not_looked_up" then logger.warn("Readwise Books: looking up the file's position failed", doc) end
         return
     end
+    local set
     if doc then
         local there = type(doc.reading_progress) == "number" and doc.reading_progress or 0
         -- further on than here, and not because we put it there: read in Reader, leave it
@@ -376,10 +384,12 @@ function Sync:syncFilePosition(b)
                 logger.warn("Readwise Books: setting the file's position failed", err)
                 return
             end
+            set = true
         end
     end
     handled[b.md5] = position
     self.state:flush()
+    return set
 end
 
 --- True if this device's position is the book's latest, going by the library book just
@@ -635,7 +645,8 @@ function Sync:run(progress)
     for _, lb in ipairs(library) do by_id[lb.id] = lb end
 
     local stats = { sessions = 0, books = 0, shelved = 0, unmatched = {}, missing = {}, added = {}, add_failed = {},
-        uploaded = {}, upload_failed = {}, processing = {}, locked = {}, unreadable = {}, too_large = {} }
+        uploaded = {}, upload_failed = {}, processing = {}, locked = {}, unreadable = {}, too_large = {},
+        placed = {} }
     stats.matched = self:autoMatch(books, library)
     self.state:flush()
 
@@ -679,7 +690,7 @@ function Sync:run(progress)
             local latest = self:isLatestHere(b, lb)
             local done, err = self:syncLinked(b, lb, stats, shelf_updates, progress)
             if not done then return nil, err end
-            if latest then self:syncFilePosition(b) end
+            if latest and self:syncFilePosition(b) then table.insert(stats.placed, b.title) end
         end
     end
     local up_ok, up_err = self:applyShelves(shelf_updates, stats)

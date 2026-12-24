@@ -199,13 +199,14 @@ function ReadwiseBooks:flushStats()
     if st and st.insertDB then pcall(st.insertDB, st) end
 end
 
---- @param upload true to upload EPUBs too, if that's turned on
-function ReadwiseBooks:newSync(upload)
+--- @param manual true for Sync now: uploads EPUBs too, if that's turned on, and checks that
+--   positions set earlier are still there
+function ReadwiseBooks:newSync(manual)
     local db = Stats.open(DataStorage:getSettingsDir() .. "/statistics.sqlite3")
     return Sync:new{
         api = API:new(self:token()), state = state(), db = db,
         local_books = self:localBooks(), device = deviceInfo(),
-        upload = upload and state():readSetting("upload_epubs") == true,
+        upload = manual and state():readSetting("upload_epubs") == true, recheck = manual,
         check_epub = Epub.check, sleep = socket.sleep,
         update_shelves = state():readSetting("update_shelves") ~= false,
     }, db
@@ -248,6 +249,7 @@ local function summary(stats)
     if stats.upload_limit then
         table.insert(lines, _("Readwise allows 10 uploads an hour. The rest are uploaded at a later sync."))
     end
+    books(stats.placed, _("Position updated for the Readwise apps: %1\nIf an app still opens the book at the old place, close the app completely and reopen it."))
     if stats.shelved > 0 then table.insert(lines, T(_("Moved %1 books to a new shelf."), stats.shelved)) end
     if #stats.missing > 0 then
         table.insert(lines, T(_("No longer in Readwise Books, matched again next time: %1"), table.concat(stats.missing, ", ")))

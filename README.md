@@ -124,7 +124,7 @@ Notes:
 
 - A session is a stretch of reading without a break of 15 minutes or more. Sessions shorter than a minute are left out. A session ends where you picked up next time (or, for the latest one, where the book is open now), so a quick look at the notes or the last page doesn't count as progress.
 - Going to a position from Readwise doesn't count as reading progress.
-- If the book's EPUB is in your Readwise account, its position there is updated too, so the Readwise apps open the book where you are in KOReader. The file is found by its title the first time you use **Sync now**; if two files have the same title, neither is changed. If you've read further in Readwise Reader, its position is left alone.
+- If the book's EPUB is in your Readwise account, its position there is updated too, so the Readwise apps open the book where you are in KOReader. The file is found by its title the first time you use **Sync now**; if two files have the same title, neither is changed. If you've read further in Readwise Reader, its position is left alone. **Sync now** also checks that the position is still there. An app that was already running may keep the old place until you close it completely and reopen it.
 - Reading is sent when the Kindle goes to sleep, so a long read with the Kindle asleep in between shows up as several sessions.
 - If the connection drops while sessions are being sent, the plugin checks which ones Readwise recorded before sending again, so none are counted twice.
 - If Readwise recognizes a book being added as one you already have (say, under another title), it links to that one and keeps its shelf and dates.

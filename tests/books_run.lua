@@ -463,12 +463,12 @@ do
     end
     function api:moveEdition(e, to) table.insert(srv.moves, { e, to }) return true end
     local slept
-    local function run(ust, only, upload)
+    local function run(ust, only, upload, recheck)
         slept = 0
         local list = {}
         for _, b in ipairs(books) do if not only or only[b.md5] then table.insert(list, b) end end
         local sy = Sync:new{ api = api, state = ust, db = db, local_books = list, device = device, now = T0 + 86400,
-            upload = upload ~= false, sleep = function(sec) slept = slept + sec end,
+            upload = upload ~= false, recheck = recheck, sleep = function(sec) slept = slept + sec end,
             check_epub = function(f) return f:find("drm") and "locked" or "ok" end }
         return sy:run(function(text, how) if srv.messages then table.insert(srv.messages, { text, how }) end end), sy
     end
@@ -560,6 +560,17 @@ do
     ust.data.file_positions.new, srv.docs[1].reading_progress, mine.progress = nil, 0.002, 0.4
     run(ust, one)
     check(srv.docs[1].reading_progress == 0.4, "file position: caught up without new reading")
+    -- an app put its old position back
+    srv.docs[1].reading_progress = 0.002
+    us = run(ust, one)
+    check(srv.docs[1].reading_progress == 0.002 and #us.placed == 0, "file position: a quiet sync doesn't look again")
+    us = run(ust, one, nil, true)
+    check(srv.docs[1].reading_progress == 0.4 and #us.placed == 1, "file position: put back by an app, set again by Sync now")
+    us = run(ust, one, nil, true)
+    check(#us.placed == 0, "file position: nothing to report when it's right")
+    srv.docs[1].reading_progress = 0.6
+    run(ust, one, nil, true)
+    check(srv.docs[1].reading_progress == 0.6, "file position: Sync now doesn't move it back when read on in Reader")
     -- read on in the app
     ust.data.file_positions.new, srv.docs[1].reading_progress, mine.progress = nil, 0.002, 0.7
     run(ust, one)
@@ -578,8 +589,11 @@ do
     srv.reader_down = nil
     api.quick = true
     local lists = srv.lists
+    local up = ust.data.uploads.new
+    ust.data.uploads.new = { state = "failed", tries = 9 }
     run(ust, one, false)
-    check(srv.lists == lists and srv.docs[1].reading_progress == 0.002, "file position: no search in the quick sync")
+    ust.data.uploads.new = up
+    check(srv.lists == lists and srv.docs[1].reading_progress == 0.002, "file position: no search in the quick sync when there may be no file")
     api.quick = nil
     table.insert(srv.docs, { id = "d3", title = newbook.title, reading_progress = 0 })
     run(ust, one)
