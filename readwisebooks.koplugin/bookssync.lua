@@ -370,7 +370,8 @@ end
 
 --- Upload one EPUB, up to where Readwise starts processing it.
 -- @return "processing" | "have" | "locked" | "unreadable" | "too_large", or nil and an error
-function Sync:uploadBook(b, by_id)
+-- @param on_percent optional function(0-100) while the file is being sent
+function Sync:uploadBook(b, by_id, on_percent)
     local uploads = self:get("uploads")
     local link = self:get("links")[b.md5]
     local lb = link and link.book_id and by_id[link.book_id]
@@ -402,7 +403,8 @@ function Sync:uploadBook(b, by_id)
     uploads[b.md5] = up
     self.state:flush()
     local err
-    ok, err = self.api:putFile(res.upload_url, res.upload_headers, b.file, b.size)
+    ok, err = self.api:putFile(res.upload_url, res.upload_headers, b.file, b.size,
+        on_percent and function(sent) on_percent(math.min(100, math.floor(sent / b.size * 100))) end)
     if ok then ok, err = self.api:completeUpload(up.id, up.shelf) end
     if not ok then
         -- a "started" upload is looked at again next time: its last step may have worked
@@ -499,10 +501,18 @@ function Sync:uploadEpubs(books, by_id, stats, progress)
     if not self.upload then return true end
     local sent = 0
     for _, b in ipairs(self:uploadCandidates(books)) do
-        if progress(string.format("Uploading to Readwise (%.1f MB)\n%s", (b.size or 0) / 1048576, b.title)) == false then
-            return false
+        local function text(percent)
+            return string.format("Uploading: %d%% of %.1f MB\n%s", percent, (b.size or 0) / 1048576, b.title)
         end
-        local result, up_err = self:uploadBook(b, by_id)
+        if progress(text(0)) == false then return false end
+        local last_time, last_percent = os.time(), 0
+        local result, up_err = self:uploadBook(b, by_id, function(percent)
+            -- at most once a second, so drawing doesn't slow the upload down
+            if percent > last_percent and (os.time() ~= last_time or percent == 100) then
+                last_time, last_percent = os.time(), percent
+                progress(text(percent), "busy")
+            end
+        end)
         if result == "processing" then
             sent = sent + 1
         elseif result == "locked" or result == "unreadable" or result == "too_large" then
@@ -515,9 +525,17 @@ function Sync:uploadEpubs(books, by_id, stats, progress)
         end
     end
     if sent == 0 then return true end
+    local waited = 0
+    local function waitText() return string.format("Readwise is processing the upload… %d s", waited) end
+    if progress(waitText()) == false then return false end
     for _, seconds in ipairs(UPLOAD_WAITS) do
-        if progress("Waiting for Readwise to process the upload…") == false then return false end
-        self.sleep(seconds)
+        -- in short steps, so the message keeps moving and a tap is noticed
+        while seconds > 0 do
+            local step = math.min(seconds, 2)
+            self.sleep(step)
+            seconds, waited = seconds - step, waited + step
+            if progress(waitText(), "update") == false then return false end
+        end
         waiting = self:checkUploads(books, by_id, stats)
         if waiting == 0 or not waiting then break end
     end
@@ -525,7 +543,9 @@ function Sync:uploadEpubs(books, by_id, stats, progress)
 end
 
 --- Sync everything.
--- @param progress optional function(text) -> false to abort
+-- @param progress optional function(text, how) -> false to abort; `how` is nil for a new
+--   message, "update" to change the one on screen, "busy" to do that in the middle of a
+--   transfer (it can't be stopped or yield then)
 -- @return stats { sessions, books, shelved, matched, unmatched = {books}, missing = {titles} } or nil, error
 function Sync:run(progress)
     progress = progress or function() return true end

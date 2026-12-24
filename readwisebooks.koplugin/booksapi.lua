@@ -180,23 +180,32 @@ function API:createUpload(file_name, size)
 end
 
 --- Send a file to the address createUpload gave (it's not Readwise's own: no token here).
-function API:putFile(url, headers, file, size)
+-- @param on_sent optional function(bytes sent so far), called often; it must not yield
+function API:putFile(url, headers, file, size, on_sent)
     local fh = io.open(file, "rb")
     if not fh then return false, "cannot_open_file" end
     local h = { ["User-Agent"] = USER_AGENT }
     for k, v in pairs(type(headers) == "table" and headers or {}) do h[k:lower()] = tostring(v) end
     h["content-length"] = tostring(size)
-    local sink = {}
+    local sink, sent = {}, 0
+    local function source()
+        local chunk = fh:read(16384)
+        if chunk then
+            sent = sent + #chunk
+            if on_sent then on_sent(sent) end
+        end
+        return chunk
+    end
     -- no limit on the whole transfer (books can be large), only on standing still
     socketutil:set_timeout(30, -1)
     local ok, code, resp_headers, status = pcall(function()
         return socket.skip(1, http.request{
             url = url, method = "PUT", headers = h,
-            source = ltn12.source.file(fh), sink = ltn12.sink.table(sink),
+            source = source, sink = ltn12.sink.table(sink),
         })
     end)
     socketutil:reset_timeout()
-    pcall(fh.close, fh) -- (already closed if it was read to the end)
+    fh:close()
     if not ok or resp_headers == nil then
         logger.warn("Readwise Books API: upload failed", status or code)
         return false, "network_error"

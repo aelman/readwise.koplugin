@@ -328,7 +328,10 @@ function ReadwiseBooks:syncNow()
         Trapper:wrap(function()
             local sync, db = self:newSync(true)
             self.syncing = true
-            local ok, stats, err = pcall(sync.run, sync, function(text) return Trapper:info(text) end)
+            local ok, stats, err = pcall(sync.run, sync, function(text, how)
+                -- "update"/"busy": redraw the message in place; "busy" also skips looking for taps
+                return Trapper:info(text, how ~= nil, how == "busy")
+            end)
             self.syncing = nil
             if not ok then stats, err = nil, stats end
             if db then db:close() end

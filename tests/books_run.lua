@@ -419,7 +419,8 @@ do
         srv.ups[id] = { id = id, upload_status = "pending", name = name, size = size }
         return true, { upload = { id = id }, upload_url = "https://s3/" .. id, upload_headers = {} }
     end
-    function api:putFile(url)
+    function api:putFile(url, _headers, _file, size, on_sent)
+        for i = 1, 4 do on_sent(size * i / 4) end
         if srv.put_fails then return false, "network_error" end
         local id = tonumber(url:match("%d+$"))
         srv.ups[id].arrived = true
@@ -458,7 +459,7 @@ do
         local sy = Sync:new{ api = api, state = ust, db = db, local_books = list, device = device, now = T0 + 86400,
             upload = upload ~= false, sleep = function(sec) slept = slept + sec end,
             check_epub = function(f) return f:find("drm") and "locked" or "ok" end }
-        return sy:run(), sy
+        return sy:run(function(text, how) if srv.messages then table.insert(srv.messages, { text, how }) end end), sy
     end
     local function newState() local x = store() x:saveSetting("since", 0) return x end
 
@@ -493,6 +494,15 @@ do
     srv.ready_after = 0
     us = run(ust, one, false)
     check(#us.uploaded == 1 and #srv.creates == 1 and #srv.sessions == 1, "upload: finished at the next sync, also a quiet one")
+
+    reset() srv.messages = {}
+    run(newState(), one)
+    local full, moving = false, 0
+    for _, m in ipairs(srv.messages) do
+        if m[1]:find("Uploading: 100%% of") and m[2] == "busy" then full = true end
+        if m[1]:find("processing the upload… %d+ s") and m[2] == "update" then moving = moving + 1 end
+    end
+    check(full and moving >= 2, "upload: the message keeps moving")
 
     reset() srv.lose_complete = true
     ust = newState()
