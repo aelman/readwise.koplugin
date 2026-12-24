@@ -363,5 +363,167 @@ do
     check(Sync.pageFor(0, 14) == 1 and Sync.pageFor(1, 14) == 14 and Sync.pageFor(1.2, 14) == 14, "page: stays in range")
 end
 
+-- 9. uploading EPUBs
+do
+    local Epub = require("booksepub")
+    local font = '<encryption><enc:EncryptedData><enc:EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/></enc:EncryptedData></encryption>'
+    local adept = font .. '<EncryptedData><EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"></EncryptionMethod></EncryptedData>'
+    check(not Epub.isLocked(nil) and not Epub.isLocked(font) and not Epub.isLocked("<encryption></encryption>"), "epub: scrambled fonts aren't DRM")
+    check(Epub.isLocked(adept) and Epub.isLocked("<EncryptedData></EncryptedData>"), "epub: encrypted text is DRM")
+    local Writer = require("ffi/archiver").Writer
+    local function make(name, files)
+        local z = Writer:new{}
+        z:open(tmp .. "/" .. name, "epub")
+        for path, text in pairs(files) do z:addFileFromMemory(path, text) end
+        z:close()
+        return tmp .. "/" .. name
+    end
+    check(Epub.check(make("plain.epub", { ["META-INF/container.xml"] = "<c/>", ["a.html"] = "x" })) == "ok", "epub: plain file")
+    check(Epub.check(make("font.epub", { ["META-INF/container.xml"] = "<c/>", ["META-INF/encryption.xml"] = font })) == "ok", "epub: file with scrambled fonts")
+    check(Epub.check(make("drm.epub", { ["META-INF/container.xml"] = "<c/>", ["META-INF/encryption.xml"] = adept })) == "locked", "epub: file with DRM")
+    check(Epub.check(make("zip.epub", { ["a.txt"] = "x" })) == "unreadable", "epub: not an EPUB")
+    local g = io.open(tmp .. "/junk.epub", "w") g:write("junk") g:close()
+    check(Epub.check(tmp .. "/junk.epub") == "unreadable" and Epub.check(tmp .. "/nofile.epub") == "unreadable", "epub: damaged or missing file")
+
+    dbpath = tmp .. "/uploads.sqlite3"
+    os.remove(dbpath)
+    w = SQ3.open(dbpath)
+    w:exec([[CREATE TABLE book (id integer PRIMARY KEY, title text, authors text, pages integer, md5 text, last_open integer);
+      CREATE TABLE page_stat_data (id_book integer, page integer, start_time integer, duration integer, total_pages integer);]])
+    local names = { "new", "tracked", "hasfile", "drm", "finished", "hold", "old", "peek", "pdf", "fromreader", "skipped", "big" }
+    local books = {}
+    for i, n in ipairs(names) do
+        w:exec(string.format("INSERT INTO book VALUES (%d, 'Up %s', 'Au Thor', 100, '%s', %d)", i, n, n, n == "old" and T0 - 40 * 86400 or T0))
+        addRows(i, { { 5, 0, n == "peek" and 20 or 90 } })
+        books[i] = { md5 = n, file = "/b/" .. n .. ".EPUB", title = "Up " .. n, authors = "Au Thor", isbns = {}, percent = 0.05,
+            kind = n == "pdf" and "pdf" or "epub", complete = n == "finished", on_hold = n == "hold" or nil,
+            from_reader = n == "fromreader" or nil, size = n == "big" and Sync.MAX_UPLOAD + 1 or 1000 }
+    end
+    db = Stats.open(dbpath)
+    local lib, srv
+    local api = {}
+    local function reset()
+        lib = { { id = 21, title = "Up tracked", author = "Au Thor", status = "want_to_read", editions = { { id = 1, kind = "goodreads" } } },
+            { id = 22, title = "Up hasfile", author = "Au Thor", status = "currently_reading", editions = { { id = 2, kind = "upload" } } } }
+        srv = { creates = {}, puts = {}, completes = {}, moves = {}, sessions = {}, updates = {}, ups = {}, looks = 0, ready_after = 2 }
+    end
+    function api:listBooks() local out = {} for i, x in ipairs(lib) do out[i] = x end return true, out end
+    function api:getBook(id) for _, x in ipairs(lib) do if x.id == id then return true, x end end return true, nil end
+    function api:createBooks() return true, { { status = "error" } } end
+    function api:updateBooks(items) local r = {} for i, it in ipairs(items) do table.insert(srv.updates, it) r[i] = { status = "updated" } end return true, r end
+    function api:createSessions(items) local r = {} for i, it in ipairs(items) do table.insert(srv.sessions, it) r[i] = { status = "created" } end return true, r end
+    function api:createUpload(name, size)
+        if srv.limit and #srv.creates >= srv.limit then return false, "rate_limited" end
+        table.insert(srv.creates, name)
+        local id = 500 + #srv.creates
+        srv.ups[id] = { id = id, upload_status = "pending", name = name, size = size }
+        return true, { upload = { id = id }, upload_url = "https://s3/" .. id, upload_headers = {} }
+    end
+    function api:putFile(url)
+        if srv.put_fails then return false, "network_error" end
+        local id = tonumber(url:match("%d+$"))
+        srv.ups[id].arrived = true
+        table.insert(srv.puts, url)
+        return true
+    end
+    function api:completeUpload(id, shelf)
+        if not srv.ups[id].arrived then return false, "refused" end
+        table.insert(srv.completes, { id = id, shelf = shelf })
+        srv.ups[id].upload_status, srv.ups[id].shelf = "processing", shelf
+        if srv.lose_complete then srv.lose_complete = nil return false, "network_error" end
+        return true
+    end
+    function api:getUploads(ids)
+        srv.looks = srv.looks + 1
+        local out = {}
+        for _, id in ipairs(ids) do
+            local u = srv.ups[id]
+            if u and u.upload_status == "processing" and srv.looks >= srv.ready_after then
+                u.upload_status = srv.process_fails and "failed" or "ready"
+                if not srv.process_fails then
+                    u.book = { id = id + 1000, title = u.name:gsub("%.epub$", ""), status = u.shelf, editions = { { id = id + 2000, kind = "upload" } } }
+                    table.insert(lib, u.book)
+                end
+            end
+            out[id] = u
+        end
+        return true, out
+    end
+    function api:moveEdition(e, to) table.insert(srv.moves, { e, to }) return true end
+    local slept
+    local function run(ust, only, upload)
+        slept = 0
+        local list = {}
+        for _, b in ipairs(books) do if not only or only[b.md5] then table.insert(list, b) end end
+        local sy = Sync:new{ api = api, state = ust, db = db, local_books = list, device = device, now = T0 + 86400,
+            upload = upload ~= false, sleep = function(sec) slept = slept + sec end,
+            check_epub = function(f) return f:find("drm") and "locked" or "ok" end }
+        return sy:run(), sy
+    end
+    local function newState() local x = store() x:saveSetting("since", 0) return x end
+
+    reset()
+    local ust = newState()
+    ust:saveSetting("links", { skipped = { skip = true } })
+    local us = run(ust, nil, false)
+    check(us and #srv.creates == 0 and srv.looks == 0, "upload: nothing sent unless it's on")
+    reset()
+    ust = newState()
+    ust:saveSetting("links", { skipped = { skip = true } })
+    us = run(ust)
+    check(us and table.concat(srv.creates, ",") == "new.epub,tracked.epub", "upload: only unlocked EPUBs being read that aren't there (" .. table.concat(srv.creates, ",") .. ")")
+    check(us and #us.uploaded == 2 and us.locked[1] == "Up drm" and #us.locked == 1 and us.too_large[1] == "Up big", "upload: reported")
+    check(ust.data.uploads.hasfile.state == "have" and ust.data.uploads.new.state == "done", "upload: remembered")
+    check(ust.data.links.new.book_id == 1501 and ust.data.links.new.how == "uploaded", "upload: new book linked")
+    check(srv.completes[1].shelf == "currently_reading" and srv.completes[2].shelf == "want_to_read", "upload: shelf kept, or Currently reading")
+    check(#srv.moves == 1 and srv.moves[1][1] == 2502 and srv.moves[1][2] == 21 and ust.data.links.tracked.book_id == 21, "upload: merged into the book it was tracked as")
+    local to = {}
+    for _, it in ipairs(srv.sessions) do to[it.book_id] = (to[it.book_id] or 0) + 1 end
+    check(to[1501] == 1 and to[21] == 1 and not to[1502], "upload: reading sent to the right books")
+    local started for _, u in ipairs(srv.updates) do if u.id == 1501 then started = u.started_reading_at end end
+    check(started == Sync.iso(T0), "upload: start date set")
+    us = run(ust)
+    check(#srv.creates == 2 and #us.uploaded == 0, "upload: only once")
+
+    local one = { new = true }
+    reset() srv.ready_after = 100
+    ust = newState()
+    us = run(ust, one)
+    check(#us.processing == 1 and #us.unmatched == 0 and #srv.sessions == 0 and slept == 60, "upload: slow processing, its reading waits (" .. slept .. " s)")
+    srv.ready_after = 0
+    us = run(ust, one, false)
+    check(#us.uploaded == 1 and #srv.creates == 1 and #srv.sessions == 1, "upload: finished at the next sync, also a quiet one")
+
+    reset() srv.lose_complete = true
+    ust = newState()
+    us = run(ust, one)
+    check(us and #us.upload_failed == 1 and ust.data.uploads.new.state == "started", "upload: lost answer doesn't stop the sync")
+    run(ust, one)
+    us = run(ust, one)
+    check(#srv.creates == 1 and #us.uploaded == 1, "upload: lost answer isn't uploaded twice")
+
+    reset() srv.put_fails = true
+    ust = newState()
+    run(ust, one)
+    srv.put_fails = nil
+    us = run(ust, one)
+    check(#srv.creates == 2 and #srv.puts == 1 and #us.uploaded == 1, "upload: failed transfer tried again")
+
+    reset() srv.process_fails = true
+    ust = newState()
+    run(ust, one) run(ust, one) us = run(ust, one)
+    check(#srv.creates == 2 and #us.uploaded == 0 and ust.data.uploads.new.state == "failed", "upload: given up after two tries")
+
+    reset() srv.limit = 1
+    ust = newState()
+    ust:saveSetting("links", { skipped = { skip = true } })
+    us = run(ust)
+    check(us.upload_limit and #us.uploaded == 1 and #srv.sessions > 0, "upload: hourly limit, the rest goes on")
+    srv.limit = nil
+    us = run(ust)
+    check(#us.uploaded == 1 and #srv.creates == 2, "upload: the rest at the next sync")
+    w:close(); db:close()
+end
+
 print(failed == 0 and "ALL PASSED" or (failed .. " FAILED"))
 os.exit(failed == 0 and 0 or 1)

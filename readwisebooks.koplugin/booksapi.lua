@@ -41,10 +41,11 @@ function API.buildQuery(params)
 end
 
 --- Perform a request. `body` is a Lua table that is JSON-encoded.
-function API:request(method, path, body)
+-- @param no_wait true to return "rate_limited" right away instead of waiting
+function API:request(method, path, body, no_wait)
     if not self.token or self.token == "" then return false, "no_token", nil end
     local url = path:match("^https?://") and path or (BASE .. path)
-    local tries = self.quick and 1 or MAX_RETRIES
+    local tries = (self.quick or no_wait) and 1 or MAX_RETRIES
     for attempt = 1, tries do
         local sink = {}
         local headers = {
@@ -85,6 +86,7 @@ function API:request(method, path, body)
             logger.warn("Readwise Books API: HTTP", code, method, url, content:sub(1, 300))
             if code == 401 then return false, "unauthorized", code end
             if code == 403 then return false, "forbidden", code end
+            if code == 429 then return false, "rate_limited", code end
             return false, "http_error", code
         end
     end
@@ -116,8 +118,10 @@ function API:listBooks(params)
 end
 
 --- One book of the library. Returns ok, book (nil if it's no longer there) or error.
-function API:getBook(id)
-    local ok, res = self:request("GET", "/books" .. API.buildQuery({ ids = id }))
+-- @param editions true to include its editions (the files and other sources it comes from)
+function API:getBook(id, editions)
+    local ok, res = self:request("GET", "/books" .. API.buildQuery({ ids = id,
+        include_fields = editions and "editions" or nil }))
     if not ok then return false, res end
     local b = (res.results or {})[1]
     return true, b and b.id == id and dropNulls(b) or nil
@@ -152,5 +156,76 @@ function API:createBooks(items) return self:batch("POST", "/books", items, 10) e
 function API:updateBooks(items) return self:batch("PATCH", "/books", items, 100) end
 --- Record finished reading sessions (10 per request).
 function API:createSessions(items) return self:batch("POST", "/sessions", items, 10) end
+
+--- Merge an edition into another book of the library. Returns ok, error.
+function API:moveEdition(edition_id, to_book_id)
+    local ok, res = self:request("POST", "/grouping", { items = {
+        { action = "move", edition_id = edition_id, to_book_id = to_book_id } } })
+    if not ok then return false, res end
+    local r = (res.results or {})[1]
+    if r and r.status == "done" then return true end
+    return false, "refused"
+end
+
+--- Start uploading an EPUB. Readwise allows 10 an hour, so this doesn't wait when limited.
+-- @return ok, { upload = { id }, upload_url, upload_headers } or error
+function API:createUpload(file_name, size)
+    local ok, res = self:request("POST", "/uploads", { items = { { file_name = file_name, size = size } } }, true)
+    if not ok then return false, res end
+    local r = (res.results or {})[1]
+    if r and r.status == "created" and type(r.upload) == "table" and type(r.upload_url) == "string" then
+        return true, r
+    end
+    return false, "refused"
+end
+
+--- Send a file to the address createUpload gave (it's not Readwise's own: no token here).
+function API:putFile(url, headers, file, size)
+    local fh = io.open(file, "rb")
+    if not fh then return false, "cannot_open_file" end
+    local h = { ["User-Agent"] = USER_AGENT }
+    for k, v in pairs(type(headers) == "table" and headers or {}) do h[k:lower()] = tostring(v) end
+    h["content-length"] = tostring(size)
+    local sink = {}
+    -- no limit on the whole transfer (books can be large), only on standing still
+    socketutil:set_timeout(30, -1)
+    local ok, code, resp_headers, status = pcall(function()
+        return socket.skip(1, http.request{
+            url = url, method = "PUT", headers = h,
+            source = ltn12.source.file(fh), sink = ltn12.sink.table(sink),
+        })
+    end)
+    socketutil:reset_timeout()
+    pcall(fh.close, fh) -- (already closed if it was read to the end)
+    if not ok or resp_headers == nil then
+        logger.warn("Readwise Books API: upload failed", status or code)
+        return false, "network_error"
+    end
+    if code >= 200 and code < 300 then return true end
+    logger.warn("Readwise Books API: upload refused, HTTP", code)
+    return false, "http_error"
+end
+
+--- Add an uploaded file to the library, on shelf `status`. Doing it twice does no harm.
+function API:completeUpload(id, status)
+    local ok, res = self:request("POST", "/uploads/complete", { items = { { id = id, status = status } } })
+    if not ok then return false, res end
+    local r = (res.results or {})[1]
+    if r and (r.status == "processing" or r.status == "existing") then return true end
+    return false, "refused"
+end
+
+--- Uploads by id. Returns ok, { [id] = upload } or error.
+function API:getUploads(ids)
+    local ok, res = self:request("GET", "/uploads" .. API.buildQuery({ ids = table.concat(ids, ","), limit = 100 }))
+    if not ok then return false, res end
+    local out = {}
+    for _, u in ipairs(res.results or {}) do
+        dropNulls(u)
+        if u.book then dropNulls(u.book) end
+        out[u.id] = u
+    end
+    return true, out
+end
 
 return API

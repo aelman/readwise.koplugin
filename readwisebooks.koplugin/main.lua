@@ -25,11 +25,13 @@ local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local logger = require("logger")
+local socket = require("socket")
 local util = require("util")
 local _ = require("gettext")
 local T = require("ffi/util").template
 
 local API = require("booksapi")
+local Epub = require("booksepub")
 local Match = require("booksmatch")
 local Stats = require("booksstats")
 local Sync = require("bookssync")
@@ -154,6 +156,8 @@ function ReadwiseBooks:localBook(file, skip_dir)
         authors = props.authors and props.authors:gsub("\n", ", ") or nil,
         isbns = Match.isbnsFrom(props.identifiers),
         complete = summary.status == "complete",
+        on_hold = summary.status == "abandoned" or nil,
+        size = lfs.attributes(file, "size"),
         percent = open and self:currentPercent() or ds:readSetting("percent_finished"),
         from_reader = from_reader or nil, kind = ext,
     }
@@ -195,11 +199,14 @@ function ReadwiseBooks:flushStats()
     if st and st.insertDB then pcall(st.insertDB, st) end
 end
 
-function ReadwiseBooks:newSync()
+--- @param upload true to upload EPUBs too, if that's turned on
+function ReadwiseBooks:newSync(upload)
     local db = Stats.open(DataStorage:getSettingsDir() .. "/statistics.sqlite3")
     return Sync:new{
         api = API:new(self:token()), state = state(), db = db,
         local_books = self:localBooks(), device = deviceInfo(),
+        upload = upload and state():readSetting("upload_epubs") == true,
+        check_epub = Epub.check, sleep = socket.sleep,
         update_shelves = state():readSetting("update_shelves") ~= false,
     }, db
 end
@@ -228,6 +235,18 @@ local function summary(stats)
     end
     if #stats.add_failed > 0 then
         table.insert(lines, T(_("Couldn't add to Readwise Books: %1"), table.concat(stats.add_failed, ", ")))
+    end
+    local function books(list, text)
+        if #list > 0 then table.insert(lines, T(text, table.concat(list, ", "))) end
+    end
+    books(stats.uploaded, _("Uploaded to Readwise: %1"))
+    books(stats.processing, _("Uploaded, and Readwise is still processing: %1\nTheir reading is sent at a later sync."))
+    books(stats.upload_failed, _("Couldn't upload: %1"))
+    books(stats.locked, _("Not uploaded, copy-protected: %1"))
+    books(stats.unreadable, _("Not uploaded, the EPUB couldn't be read: %1"))
+    books(stats.too_large, _("Not uploaded, larger than 100 MB: %1"))
+    if stats.upload_limit then
+        table.insert(lines, _("Readwise allows 10 uploads an hour. The rest are uploaded at a later sync."))
     end
     if stats.shelved > 0 then table.insert(lines, T(_("Moved %1 books to a new shelf."), stats.shelved)) end
     if #stats.missing > 0 then
@@ -269,6 +288,32 @@ function ReadwiseBooks:askHistory(on_done)
     })
 end
 
+--- Ask once whether EPUBs should be uploaded, when there are any to upload.
+-- @return true if it's asking (on_done is called after the answer)
+function ReadwiseBooks:askUpload(on_done)
+    if state():readSetting("upload_epubs") ~= nil then return false end
+    local sync, db = self:newSync()
+    local books = db and sync:uploadCandidates() or {}
+    if db then db:close() end
+    if #books == 0 then return false end
+    local titles = {}
+    for i, b in ipairs(books) do if i <= 5 then table.insert(titles, b.title) end end
+    local function answer(value)
+        state():saveSetting("upload_epubs", value)
+        state():flush()
+        on_done()
+    end
+    UIManager:show(ConfirmBox:new{
+        text = T(_("Upload the EPUBs you're reading to your Readwise account?\n\n%1\n\nThe whole file is sent, and the book then appears in Readwise Reader and Readwise Books. From now on, Sync now does this for each EPUB you're reading that isn't copy-protected. You can change this in Readwise Books › Settings."),
+            table.concat(titles, "\n") .. (#books > 5 and "\n…" or "")),
+        ok_text = _("Upload"),
+        cancel_text = _("Don't upload"),
+        ok_callback = function() answer(true) end,
+        cancel_callback = function() answer(false) end,
+    })
+    return true
+end
+
 function ReadwiseBooks:syncNow()
     if not self:token() then
         UIManager:show(InfoMessage:new{ text = ERRORS.no_token })
@@ -278,9 +323,10 @@ function ReadwiseBooks:syncNow()
     if state():readSetting("since") == nil then
         return self:askHistory(function() self:syncNow() end)
     end
+    if self:askUpload(function() self:syncNow() end) then return end
     NetworkMgr:runWhenOnline(function()
         Trapper:wrap(function()
-            local sync, db = self:newSync()
+            local sync, db = self:newSync(true)
             self.syncing = true
             local ok, stats, err = pcall(sync.run, sync, function(text) return Trapper:info(text) end)
             self.syncing = nil
@@ -595,6 +641,14 @@ function ReadwiseBooks:addToMainMenu(menu_items)
                         checked_func = function() return state():readSetting("update_shelves") ~= false end,
                         callback = function()
                             state():saveSetting("update_shelves", state():readSetting("update_shelves") == false)
+                            state():flush()
+                        end,
+                    },
+                    {
+                        text = _("Upload EPUBs I'm reading to Readwise (Sync now only)"),
+                        checked_func = function() return state():readSetting("upload_epubs") == true end,
+                        callback = function()
+                            state():saveSetting("upload_epubs", state():readSetting("upload_epubs") ~= true)
                             state():flush()
                         end,
                     },

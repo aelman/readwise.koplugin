@@ -552,6 +552,23 @@ p.progress_base = nil
 check(sync:newerPosition(p, 0.2, 0.6) == 0.6, "position: first check after an upgrade asks if different")
 lib:removeDoc(p.id)
 
+-- an EPUB uploaded from this device isn't downloaded next to the original
+do
+    local up = { title = "My Own Book!", file = TMP .. "/own.epub" }
+    local own = Sync:new(lib, sync.api, { uploads = function() return { up } end })
+    check(not own:isOwnUpload({ category = "epub", title = "My own book" }), "own upload: original gone, downloaded")
+    local fh = io.open(up.file, "w") fh:write("x") fh:close()
+    own.own_uploads = nil
+    check(own:isOwnUpload({ category = "epub", title = "My own book" }), "own upload: recognized")
+    check(not own:isOwnUpload({ category = "epub", title = "Other" }) and not own:isOwnUpload({ category = "article", title = "My Own Book" }),
+        "own upload: other documents aren't")
+    server.docs = { { id = "01OWN", title = "My Own Book", location = "new", category = "epub", raw_source_url = "https://x/own.epub",
+        saved_at = "2027-01-01", parent_id = NULL } }
+    local st = own:syncAll()
+    check(st and lib:getDoc("01OWN") and lib:getDoc("01OWN").file == nil, "own upload: listed, not downloaded")
+    lib:removeDoc("01OWN")
+end
+
 -- which page a Readwise position is on
 do
     local all, rounded = true, true

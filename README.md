@@ -108,8 +108,17 @@ It also picks up your place from elsewhere: if you've read on in the Readwise Bo
 **Use:** **Tools › Readwise Books**:
 
 - **Sync now** sends new reading sessions. The first time, it asks whether to send your earlier reading history from KOReader's statistics too, or only sessions from now on.
-- **Match books** lists your books in KOReader and whether each is matched to a book in your Readwise Books library. Books are matched automatically by ISBN (from the EPUB's metadata) or by exact title and author. For a book that isn't matched, tap it to choose the right book from your library, add it to Readwise Books, or not sync it at all. Other than EPUBs from the `Readwise` folder, books are never added to your library unless you choose to.
-- **Settings:** moving books between shelves (on by default), syncing right after you close a book or the Kindle goes to sleep, when Wi-Fi is on (on by default), and the access token.
+- **Match books** lists your books in KOReader and whether each is matched to a book in your Readwise Books library. Books are matched automatically by ISBN (from the EPUB's metadata) or by exact title and author. For a book that isn't matched, tap it to choose the right book from your library, add it to Readwise Books, or not sync it at all. Other than EPUBs from the `Readwise` folder, and the EPUBs you're reading if you turned uploading on, books are never added to your library unless you choose to.
+- **Settings:** moving books between shelves (on by default), uploading the EPUBs you're reading (off until you say yes, see below), syncing right after you close a book or the Kindle goes to sleep, when Wi-Fi is on (on by default), and the access token.
+
+**Uploading EPUBs:** **Sync now** can upload the EPUBs you're reading to your Readwise account, so you can go on reading them in Readwise Reader and Readwise Books. The first time there's something to upload, it asks; nothing is uploaded unless you say yes.
+
+- "Reading" means opened in the last 30 days, read for at least a minute, and not marked finished or on hold. Books you chose not to sync, and EPUBs that came from Readwise, are left out.
+- The whole file is sent to Readwise. Copy-protected (DRM) EPUBs and files over 100 MB are never sent.
+- A book that already has a file in Readwise Books isn't uploaded again. If the book is in your library without a file, the uploaded one is merged into it.
+- Each book is uploaded once. Readwise allows 10 uploads an hour; if there are more, the rest follow at a later sync.
+- Uploads happen only with **Sync now**, not in the automatic sync after closing a book or before sleep.
+- The Readwise Reader plugin doesn't download an EPUB you uploaded from the same device while the original is still there. You can still tap it in Browse to download it.
 
 Notes:
 
@@ -141,6 +150,7 @@ Readwise Books plugin (`readwisebooks.koplugin/`):
 | `main.lua` | Menus, matching screen, finding books in KOReader's history, position question, sleep and wake |
 | `bookssync.lua` | Sync: matching, sending sessions, shelf changes (no UI code) |
 | `booksstats.lua` | Reads KOReader's reading statistics and groups them into sessions |
+| `booksepub.lua` | Checks whether an EPUB is copy-protected |
 | `booksmatch.lua` | ISBN checks and title/author matching |
 | `booksapi.lua` | Readwise Books v1 HTTP client with rate-limit retry |
 

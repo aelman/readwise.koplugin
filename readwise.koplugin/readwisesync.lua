@@ -20,6 +20,8 @@ Sync.LOCATION_NAMES = { new = "Inbox", later = "Later", shortlist = "Shortlist",
 -- @param api  readwiseapi instance
 -- @param opts { is_open = function(path) -> bool, delete_file = function(path),
 --   is_used = function(path) -> bool,
+--   uploads = function() -> list of { title, file }: EPUBs the Readwise Books plugin uploaded
+--     from this device (so they aren't downloaded again next to the original),
 --   set_cover = function(doc_path, data, ext, info) -> "set", file_size | "exists" | nil (nil = failed);
 --     data = nil draws a placeholder instead of the image;
 --     info = { title, site, author, replace = replace any existing cover (ours from 1.2/1.3),
@@ -34,6 +36,7 @@ function Sync:new(lib, api, opts)
         is_used = opts.is_used or function() return false end,
         delete_file = opts.delete_file or function(path) os.remove(path) end,
         set_cover = opts.set_cover,
+        uploads = opts.uploads or function() return {} end,
     }, self)
 end
 
@@ -175,6 +178,23 @@ function Sync:fetchCover(entry)
         return res == "set"
     end
     return false
+end
+
+local function plainTitle(title)
+    return (tostring(title or ""):lower():gsub("[^%w\128-\255]", ""))
+end
+
+--- Is this an EPUB that was uploaded from this device, with the original still here?
+function Sync:isOwnUpload(entry)
+    if entry.category ~= "epub" then return false end
+    if not self.own_uploads then
+        self.own_uploads = {}
+        for _, up in ipairs(self.uploads()) do
+            if fileExists(up.file) then self.own_uploads[plainTitle(up.title)] = true end
+        end
+        self.own_uploads[""] = nil
+    end
+    return self.own_uploads[plainTitle(entry.title)] == true
 end
 
 --- Delete a document's local file and images.
@@ -513,7 +533,9 @@ function Sync:syncAll(progress)
                     end
                     if is_doc then
                         local entry = self.lib:upsertFromApi(doc)
-                        if not fileExists(entry.file) then
+                        if not fileExists(entry.file) and self:isOwnUpload(entry) then
+                            logger.dbg("Readwise: uploaded from this device, not downloaded", entry.id)
+                        elseif not fileExists(entry.file) then
                             count = count + 1
                             if progress(string.format("%s: downloading %d\n%s", name, count, entry.title)) == false then
                                 return false

@@ -108,6 +108,17 @@ function Readwise:getSync()
         set_cover = function(path, data, ext, info)
             return self:setCover(path, data, ext, info)
         end,
+        uploads = function()
+            local path = require("datastorage"):getSettingsDir() .. "/readwisebooks.lua"
+            local list = {}
+            if require("libs/libkoreader-lfs").attributes(path, "mode") ~= "file" then return list end
+            for _, up in pairs(require("luasettings"):open(path):readSetting("uploads") or {}) do
+                if up.state == "started" or up.state == "processing" or up.state == "done" then
+                    table.insert(list, up)
+                end
+            end
+            return list
+        end,
     })
 end
 
