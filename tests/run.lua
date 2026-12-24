@@ -472,6 +472,32 @@ rc:removeCollection("Readwise · Later")
 lib:getDoc("01IMGAAAAAAAAAAAAAAAAAAAA1").tags = { "news" }
 Coll.update(lib, rc, L, N)
 check(rc.coll["Readwise · #AI"] == nil and rc.coll["Readwise · #news"] ~= nil, "collections: emptied tag collection removed")
+-- PDFs and EPUBs also get their own collection, after the locations
+local function bookFile(id, category, saved)
+    local path = lib:getDirectory() .. "/" .. id .. "." .. category
+    local fh = assert(io.open(path, "w")) fh:write("x") fh:close()
+    lib:upsertFromApi({ id = id, title = id, category = category, location = "later", saved_at = saved })
+    lib:getDoc(id).file = path
+    return path
+end
+check(rc.coll["Readwise · Books"] == nil, "collections: no Books without PDFs or EPUBs")
+local epub = bookFile("BOOKEPUB", "epub", "2026-01-01T00:00:00Z")
+local pdf = bookFile("BOOKPDF", "pdf", "2026-02-01T00:00:00Z")
+Coll.update(lib, rc, L, N)
+local books, nbooks = rc.coll["Readwise · Books"] or {}, 0
+for _ in pairs(books) do nbooks = nbooks + 1 end
+check(nbooks == 2 and books[pdf] and books[pdf].order == 1 and books[epub] and books[epub].order == 2,
+    "collections: Books has just the PDF and EPUB, newest first")
+check(rc.coll["Readwise · Later"][epub] ~= nil, "collections: books stay in their location too")
+check(ord("Readwise · Books") == ord("Readwise · Later") + 1 and ord("Readwise · #news") == ord("Readwise · Books") + 1,
+    "collections: Books between locations and tags")
+check(Coll.update(lib, rc, L, N) == false, "collections: Books unchanged, no write")
+lib:set("book_collection", false)
+Coll.update(lib, rc, L, N)
+check(rc.coll["Readwise · Books"] == nil and rc.coll["Readwise · Later"][epub] ~= nil, "collections: Books off")
+lib:set("book_collection", true)
+Coll.update(lib, rc, L, N)
+check(rc.coll["Readwise · Books"] ~= nil, "collections: Books back on")
 lib:set("tag_collections", false)
 Coll.update(lib, rc, L, N)
 check(rc.coll["Readwise · #news"] == nil and rc.coll["Readwise · Inbox"] ~= nil, "collections: tag collections off")
@@ -525,6 +551,22 @@ lib:setQueue({})
 p.progress_base = nil
 check(sync:newerPosition(p, 0.2, 0.6) == 0.6, "position: first check after an upgrade asks if different")
 lib:removeDoc(p.id)
+
+-- which page a Readwise position is on
+do
+    local all, rounded = true, true
+    for _, n in ipairs({ 1, 2, 3, 14, 100, 333, 1500 }) do
+        for page = 1, n do
+            if Sync.pageFor(page / n, n) ~= page then all = false end
+            if Sync.pageFor(math.floor(page / n * 10000 + 0.5) / 10000, n) ~= page then rounded = false end
+        end
+    end
+    check(all, "page: a page's own position leads back to it")
+    check(rounded, "page: also when rounded to 4 decimals")
+    check(Sync.pageFor(0.19615940836372, 14) == 3, "page: inside page 3 of 14, not page 2")
+    check(Sync.pageFor(0.5, 11) == 6, "page: middle of 11 pages")
+    check(Sync.pageFor(0, 14) == 1 and Sync.pageFor(1, 14) == 14 and Sync.pageFor(1.2, 14) == 14, "page: stays in range")
+end
 
 print(failures == 0 and "ALL PASSED" or (failures .. " FAILED"))
 os.exit(failures == 0 and 0 or 1)

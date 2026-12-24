@@ -479,6 +479,15 @@ function Readwise:addToMainMenu(menu_items)
                                     self:updateCollections()
                                 end,
                             },
+                            {
+                                text = _("Collection for books (PDFs and EPUBs)"),
+                                enabled_func = function() return self.lib:get("collections") == true end,
+                                checked_func = function() return self.lib:get("book_collection") == true end,
+                                callback = function()
+                                    self.lib:set("book_collection", not self.lib:get("book_collection"))
+                                    self:updateCollections()
+                                end,
+                            },
                         },
                     },
                     toggle(_("Download PDFs and EPUBs"), "include_pdf_epub"),
@@ -933,11 +942,36 @@ function Readwise:rememberOpenedPercent()
     end)
 end
 
+--- The page that shows a position (0-1) in the open document, or nil when there are no
+-- fixed pages to go by (EPUBs and articles in scroll mode).
+function Readwise:pageAt(position)
+    local rolling = self.ui.rolling
+    if rolling and self.ui.view.view_mode ~= "page" then return nil end
+    local pages = rolling and self.ui.document.info.number_of_pages
+        or self.ui.paging and self.ui.paging.number_of_pages
+    if not pages or pages < 1 then return nil end
+    return Sync.pageFor(position, pages)
+end
+
+function Readwise:isOnScreen(position)
+    local page = self:pageAt(position)
+    return page ~= nil and page == (self.ui.paging or self.ui.rolling).current_page
+end
+
+function Readwise:goToPosition(position)
+    local page = self:pageAt(position)
+    if page then
+        self.ui:handleEvent(Event:new("GotoPage", page))
+    else
+        self.ui:handleEvent(Event:new("GotoPercent", position * 100))
+    end
+end
+
 --- Go to a position (0-1) that came from Readwise.
 function Readwise:jumpTo(position)
     -- lets the Readwise Books plugin know this isn't reading progress
     self.ui:handleEvent(Event:new("ReadwiseJump", self:getLastPercent()))
-    self.ui:handleEvent(Event:new("GotoPercent", position * 100))
+    self:goToPosition(position)
 end
 
 local function isOnline() return NetworkMgr:isConnected() and NetworkMgr:isOnline() end
@@ -964,6 +998,7 @@ function Readwise:checkPosition(opening)
 
     local percent = self:getLastPercent()
     local remote = self:getSync():newerPosition(entry, percent, fetched)
+    if remote and self:isOnScreen(remote) then remote = nil end -- already on that page
     if not opening then self.opened_percent = percent end
     local function send()
         if not opening and self.lib:get("sync_on_close") then self:flushIfOnline(false) end

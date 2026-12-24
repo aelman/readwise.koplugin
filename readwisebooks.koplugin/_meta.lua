@@ -1,6 +1,6 @@
 local _ = require("gettext")
 return {
-    version = "1.8.0", -- the same in both plugins, and the release tag
+    version = "1.8.1", -- the same in both plugins, and the release tag
     fullname = _("Readwise Books"),
     description = _([[Sends your KOReader reading sessions and progress to Readwise Books.]]),
 }

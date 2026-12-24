@@ -1,6 +1,7 @@
 --[[--
 Keeps KOReader collections in step with Readwise: one per location
-("Readwise · Later") and, optionally, one per tag ("Readwise · #news").
+("Readwise · Later") and, optionally, one per tag ("Readwise · #news") and one for
+PDFs and EPUBs ("Readwise · Books").
 
 Only collections this plugin created are changed or removed; their names are
 remembered in the plugin settings. Items are in Readwise order, newest saved first.
@@ -13,6 +14,7 @@ local logger = require("logger")
 local Collections = {
     PREFIX = "Readwise · ",
 }
+Collections.BOOKS = Collections.PREFIX .. "Books"
 
 local function exists(path)
     local lfs = require("libs/libkoreader-lfs")
@@ -38,6 +40,9 @@ function Collections.wanted(lib, locations, location_names)
         end
         if lib:get("tag_collections") and entry.tags then
             for _, tag in ipairs(entry.tags) do table.insert(names, Collections.PREFIX .. "#" .. tag) end
+        end
+        if lib:get("book_collection") and (entry.category == "pdf" or entry.category == "epub") then
+            table.insert(names, Collections.BOOKS)
         end
         for _, name in ipairs(names) do
             wanted[name] = wanted[name] or {}
@@ -102,7 +107,7 @@ function Collections.update(lib, rc, locations, location_names, realpath)
         end
     end
 
-    -- list order: after the user's own collections; locations first, then tags A-Z
+    -- list order: after the user's own collections; locations first, then books, then tags A-Z
     local base = 0
     for name, settings in pairs(rc.coll_settings) do
         if not now_managed[name] and type(settings.order) == "number" and settings.order > base then
@@ -114,6 +119,7 @@ function Collections.update(lib, rc, locations, location_names, realpath)
         local name = Collections.PREFIX .. location_names[loc]
         if now_managed[name] then table.insert(ordered, name) end
     end
+    if now_managed[Collections.BOOKS] then table.insert(ordered, Collections.BOOKS) end
     local tags = {}
     for name in pairs(now_managed) do
         if name:sub(#Collections.PREFIX + 1, #Collections.PREFIX + 1) == "#" then table.insert(tags, name) end

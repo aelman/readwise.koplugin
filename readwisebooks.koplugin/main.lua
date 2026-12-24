@@ -101,6 +101,31 @@ function ReadwiseBooks:currentPercent()
     return view and view:getLastPercent()
 end
 
+--- The page that shows a position (0-1) in the open document, or nil when there are no
+-- fixed pages to go by (EPUBs and articles in scroll mode).
+function ReadwiseBooks:pageAt(position)
+    local rolling = self.ui.rolling
+    if rolling and self.ui.view.view_mode ~= "page" then return nil end
+    local pages = rolling and self.ui.document.info.number_of_pages
+        or self.ui.paging and self.ui.paging.number_of_pages
+    if not pages or pages < 1 then return nil end
+    return Sync.pageFor(position, pages)
+end
+
+function ReadwiseBooks:isOnScreen(position)
+    local page = self:pageAt(position)
+    return page ~= nil and page == (self.ui.paging or self.ui.rolling).current_page
+end
+
+function ReadwiseBooks:goToPosition(position)
+    local page = self:pageAt(position)
+    if page then
+        self.ui:handleEvent(Event:new("GotoPage", page))
+    else
+        self.ui:handleEvent(Event:new("GotoPercent", position * 100))
+    end
+end
+
 function ReadwiseBooks:openFile()
     return self.ui and self.ui.document and self.ui.document.file
 end
@@ -359,7 +384,7 @@ function ReadwiseBooks:checkBook(when)
     end)
     if db then db:close() end
     if not ok then logger.warn("Readwise Books: checking the open book failed", err) end
-    if ok and remote then self:askPosition(file, remote, percent) end
+    if ok and remote and not self:isOnScreen(remote) then self:askPosition(file, remote, percent) end
 end
 
 function ReadwiseBooks:askPosition(file, remote, percent)
@@ -373,7 +398,7 @@ function ReadwiseBooks:askPosition(file, remote, percent)
             self.asking = nil
             if self:openFile() ~= file then return end
             self:onReadwiseJump(self:currentPercent())
-            self.ui:handleEvent(Event:new("GotoPercent", remote * 100))
+            self:goToPosition(remote)
         end,
         cancel_callback = function() self.asking = nil end,
     })

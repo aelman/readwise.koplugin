@@ -32,6 +32,7 @@ function Library:load()
     if d.images_email == nil then d.images_email = false end
     if d.collections == nil then d.collections = true end
     if d.tag_collections == nil then d.tag_collections = true end
+    if d.book_collection == nil then d.book_collection = true end
     if d.covers == nil then d.covers = true end
     return self
 end

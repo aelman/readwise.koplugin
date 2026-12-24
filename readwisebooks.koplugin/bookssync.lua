@@ -274,6 +274,15 @@ function Sync:applyShelves(shelf_updates, stats)
     return true
 end
 
+--- The page (1-based) that shows a position (0-1) in a document of `pages` pages.
+-- KOReader gives a page's position as page/pages, i.e. its end, so this rounds up; its own
+-- "go to percent" rounds down and lands a page early. The bit taken off first is for
+-- positions Readwise has rounded, so a page's own position leads back to that page.
+function Sync.pageFor(position, pages)
+    local page = math.ceil(position * pages - math.min(0.05 + pages * 0.00005, 0.5))
+    return math.max(1, math.min(page, pages))
+end
+
 --- Readwise Books' position in a book, if it changed somewhere else since this device last
 -- knew it (state `positions`), so each new position is reported once.
 -- @param lb the library book, just fetched

@@ -347,5 +347,21 @@ check(ps and ps.sessions == 1 and #fake.sessions == 2 and fake.sessions[1].start
 check(pst.data.unsure.pos == nil and #sync:pending(pb) == 0, "lost answer: settled")
 w:close(); db:close()
 
+-- which page a Readwise position is on
+do
+    local all, rounded = true, true
+    for _, n in ipairs({ 1, 2, 3, 14, 100, 333, 1500 }) do
+        for page = 1, n do
+            if Sync.pageFor(page / n, n) ~= page then all = false end
+            if Sync.pageFor(math.floor(page / n * 10000 + 0.5) / 10000, n) ~= page then rounded = false end
+        end
+    end
+    check(all, "page: a page's own position leads back to it")
+    check(rounded, "page: also when rounded to 4 decimals")
+    check(Sync.pageFor(0.19615940836372, 14) == 3, "page: inside page 3 of 14, not page 2")
+    check(Sync.pageFor(0.5, 11) == 6, "page: middle of 11 pages")
+    check(Sync.pageFor(0, 14) == 1 and Sync.pageFor(1, 14) == 14 and Sync.pageFor(1.2, 14) == 14, "page: stays in range")
+end
+
 print(failed == 0 and "ALL PASSED" or (failed .. " FAILED"))
 os.exit(failed == 0 and 0 or 1)
