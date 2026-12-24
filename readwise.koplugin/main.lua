@@ -21,6 +21,7 @@ local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local logger = require("logger")
+local util = require("util")
 local _ = require("gettext")
 local T = require("ffi/util").template
 
@@ -399,6 +400,11 @@ function Readwise:addToMainMenu(menu_items)
                 callback = function() self:goToFolder() end,
             },
             {
+                text = _("Check for updates"),
+                keep_menu_open = true,
+                callback = function() self:checkForUpdates() end,
+            },
+            {
                 text = _("Settings"),
                 sub_item_table = {
                     {
@@ -621,6 +627,80 @@ function Readwise:flushIfOnline(show_result)
                 notify(T(_("Readwise: %1 change(s) sent"), sent))
             end
         end
+    end)
+end
+
+-- Updates -----------------------------------------------------------------
+
+local UPDATE_ERRORS = {
+    network_error = _("Couldn't reach GitHub. Check Wi-Fi and try again."),
+    rate_limited = _("GitHub is busy (rate limit). Try again later."),
+    bad_download = _("The download was damaged. Nothing was changed; try again."),
+    old_koreader = _("This version of KOReader can't unpack the update. Update KOReader first, or copy the plugins over USB."),
+    linked = _("The plugins are links to another folder (a development setup), so they're not updated from here."),
+    restore_failed = _("The update failed, and a plugin couldn't be put back. It's in the folder plugins/.readwise-update/old: copy the plugins over USB again before restarting KOReader."),
+}
+local PLUGIN_NAMES = {
+    ["readwise.koplugin"] = _("Readwise Reader"),
+    ["readwisebooks.koplugin"] = _("Readwise Books"),
+}
+
+local function updateError(err)
+    UIManager:show(InfoMessage:new{
+        text = UPDATE_ERRORS[err] or T(_("The update failed: %1. Nothing was changed."), tostring(err)),
+    })
+end
+
+--- Run `fn` while `text` is on screen; errors become (nil, message).
+local function withMessage(text, fn)
+    local info = InfoMessage:new{ text = text }
+    UIManager:show(info)
+    UIManager:forceRePaint()
+    local ok, res, err = pcall(fn)
+    UIManager:close(info)
+    if not ok then
+        logger.warn("Readwise: update failed", res)
+        return nil, res
+    end
+    return res, err
+end
+
+function Readwise:checkForUpdates()
+    local Update = require("readwiseupdate")
+    local plugins_dir = self.path:match("^(.*)/[^/]+/?$")
+    NetworkMgr:runWhenOnline(function()
+        local release, err = withMessage(_("Checking for updates…"), Update.latest)
+        if not release then return updateError(err) end
+        local installed = Update.installed(plugins_dir)
+        local lines = {}
+        for i = #installed, 1, -1 do
+            local p = installed[i]
+            table.insert(lines, T("%1: %2", PLUGIN_NAMES[p.name], p.version or _("older version")))
+        end
+        local versions = table.concat(lines, "\n")
+        if not Update.needed(installed, release.version) then
+            UIManager:show(InfoMessage:new{ text = _("You have the latest version.") .. "\n\n" .. versions })
+            return
+        end
+        local notes = release.notes:gsub("%*%*", ""):gsub("\r", "")
+        if #notes > 700 then notes = util.fixUtf8(notes:sub(1, 700), "") .. "…" end
+        UIManager:show(ConfirmBox:new{
+            text = T(_("Version %1 is available."), release.version) .. "\n\n" .. _("Installed:") .. "\n" .. versions
+                .. "\n\n" .. notes,
+            ok_text = #installed > 1 and _("Update both") or _("Update"),
+            ok_callback = function() self:installUpdate(plugins_dir, release) end,
+        })
+    end)
+end
+
+function Readwise:installUpdate(plugins_dir, release)
+    local Update = require("readwiseupdate")
+    NetworkMgr:runWhenOnline(function()
+        local ok, err = withMessage(T(_("Installing version %1…"), release.version), function()
+            return Update.install(plugins_dir, release)
+        end)
+        if not ok then return updateError(err) end
+        UIManager:askForRestart(T(_("Updated to version %1. Restart KOReader to use it."), release.version))
     end)
 end
 

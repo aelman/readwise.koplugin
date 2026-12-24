@@ -21,6 +21,12 @@ This repository also has a second, separate plugin, **Readwise Books** (`readwis
 3. Copy the `readwise.koplugin` folder to `koreader/plugins/` on the Kindle, so you end up with `/mnt/us/koreader/plugins/readwise.koplugin/main.lua`. For the Readwise Books plugin, copy `readwisebooks.koplugin` the same way.
 4. Eject the Kindle, then restart KOReader (top menu › ⚙ Tools › Exit › Restart KOReader).
 
+### Updating
+
+From version 1.8.0 on, go to **Tools › Readwise Reader › Check for updates** with Wi-Fi on. It shows what's new, and after you confirm, it updates Readwise Reader and Readwise Books (whichever of the two you have) and offers to restart KOReader. Your settings, token and documents aren't touched.
+
+It only checks when you tap it. The download comes from this repository's latest release and is checked against GitHub's checksum. Both plugins are replaced together: if anything fails, the versions you had are put back. If you only have Readwise Books, or to update from an older version, copy the plugins over USB as above.
+
 ## Set up
 
 1. Get your access token at <https://readwise.io/access_token>.
@@ -39,6 +45,7 @@ All of these are under Tools › **Readwise Reader**:
 | **Browse › Inbox / Later / Shortlist / Archive** | Lists the documents in that location (progress %, ⬇ = not downloaded yet). Tap to open, downloading it first if needed. Long-press to archive, move or delete the local copy. |
 | **Current document** | While reading: Archive, Move to Later/Shortlist/Inbox, or send progress and highlights now. |
 | **Open Readwise folder** | Opens the download folder in the file browser. |
+| **Check for updates** | Looks for a newer version of the plugins and installs it over Wi-Fi, after asking. |
 
 ## Quicker access
 
@@ -124,6 +131,7 @@ Notes:
 | `readwiselibrary.lua` | Persistent settings, document index and queue |
 | `readwisehtml.lua` | Builds clean HTML files from Reader content |
 | `readwiseimages.lua` | Downloads article images and points the HTML at the local copies |
+| `readwiseupdate.lua` | Downloads, checks and installs a new release of both plugins (no UI code) |
 | `readwisecollections.lua` | Keeps the "Readwise · …" KOReader collections up to date |
 
 Readwise Books plugin (`readwisebooks.koplugin/`):
@@ -151,6 +159,14 @@ The Readwise Books tests read a real SQLite statistics database, so run them wit
 ```bash
 ./luajit /path/to/repo/tests/books_run.lua /path/to/repo/readwisebooks.koplugin /tmp/readwisebooks-test
 ```
+
+The updater's tests run the same way, with a new, empty folder for temporary files:
+
+```bash
+./luajit /path/to/repo/tests/update_run.lua /path/to/repo /tmp/readwise-update-test
+```
+
+For a release, set the same `version` in both plugins' `_meta.lua` and tag it `v<version>`; the updater refuses a package whose versions don't match its tag. The zip must be named `readwise-koplugin.zip`.
 
 ## License
 
