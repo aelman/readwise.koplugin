@@ -167,6 +167,37 @@ function API:moveEdition(edition_id, to_book_id)
     return false, "refused"
 end
 
+-- An uploaded EPUB is also a document in Readwise Reader, and that document's position is
+-- where the Readwise apps open the book. These don't wait when rate limited.
+local READER = "https://readwise.io/api/v3"
+
+--- Your uploaded EPUBs in Reader. Returns ok, list of { id, title, reading_progress } or error.
+function API:listReaderEpubs()
+    local all, cursor = {}, nil
+    for _ = 1, 20 do
+        local ok, res = self:request("GET", READER .. "/list/" .. API.buildQuery({ category = "epub",
+            pageCursor = cursor }), nil, true)
+        if not ok then return false, res end
+        for _, doc in ipairs(res.results or {}) do table.insert(all, dropNulls(doc)) end
+        cursor = type(res.nextPageCursor) == "string" and res.nextPageCursor ~= "" and res.nextPageCursor or nil
+        if not cursor then return true, all end
+    end
+    return false, "too_many"
+end
+
+--- One Reader document. Returns ok, document (nil if it's no longer there) or error.
+function API:getReaderDoc(id)
+    local ok, res = self:request("GET", READER .. "/list/" .. API.buildQuery({ id = id }), nil, true)
+    if not ok then return false, res end
+    local doc = (res.results or {})[1]
+    return true, doc and doc.id == id and dropNulls(doc) or nil
+end
+
+--- Set a Reader document's position (0-1). Returns ok, error.
+function API:setReaderProgress(id, position)
+    return self:request("PATCH", READER .. "/update/" .. urlencode(id) .. "/", { reading_progress = position }, true)
+end
+
 --- Start uploading an EPUB. Readwise allows 10 an hour, so this doesn't wait when limited.
 -- @return ok, { upload = { id }, upload_url, upload_headers } or error
 function API:createUpload(file_name, size)

@@ -450,6 +450,17 @@ do
         end
         return true, out
     end
+    function api:listReaderEpubs()
+        srv.lists = (srv.lists or 0) + 1
+        if srv.reader_down then return false, "network_error" end
+        return true, srv.docs or {}
+    end
+    function api:getReaderDoc(id) for _, d in ipairs(srv.docs or {}) do if d.id == id then return true, d end end return true, nil end
+    function api:setReaderProgress(id, p)
+        for _, d in ipairs(srv.docs) do if d.id == id then d.reading_progress = p end end
+        srv.sets = (srv.sets or 0) + 1
+        return true
+    end
     function api:moveEdition(e, to) table.insert(srv.moves, { e, to }) return true end
     local slept
     local function run(ust, only, upload)
@@ -532,6 +543,51 @@ do
     srv.limit = nil
     us = run(ust)
     check(#us.uploaded == 1 and #srv.creates == 2, "upload: the rest at the next sync")
+
+    -- 10. the position the apps open the uploaded file at
+    local newbook for _, b in ipairs(books) do if b.md5 == "new" then newbook = b end end
+    newbook.percent = 0.4
+    reset()
+    srv.docs = { { id = "d1", title = newbook.title:upper(), reading_progress = 0.002 }, { id = "d2", title = newbook.title .. ": Book 2", reading_progress = 0.1 } }
+    ust = newState()
+    run(ust, one)
+    local pos = ust.data.positions.new
+    check(pos == 0.4 and srv.docs[1].reading_progress == 0.4 and srv.docs[2].reading_progress == 0.1, "file position: set for the right file")
+    run(ust, one)
+    check(srv.sets == 1 and srv.lists == 1, "file position: once per position")
+    local mine for _, x in ipairs(lib) do if x.id == ust.data.links.new.book_id then mine = x end end
+    -- as after an older version: sessions sent, file never set
+    ust.data.file_positions.new, srv.docs[1].reading_progress, mine.progress = nil, 0.002, 0.4
+    run(ust, one)
+    check(srv.docs[1].reading_progress == 0.4, "file position: caught up without new reading")
+    -- read on in the app
+    ust.data.file_positions.new, srv.docs[1].reading_progress, mine.progress = nil, 0.002, 0.7
+    run(ust, one)
+    check(srv.docs[1].reading_progress == 0.002, "file position: left alone when the book was read on elsewhere")
+    mine.progress, srv.docs[1].reading_progress = 0.4, 0.6
+    run(ust, one)
+    check(srv.docs[1].reading_progress == 0.6, "file position: not moved back when read on in Reader")
+    -- going back here is followed, when the file is where we put it
+    ust.data.positions.new, ust.data.file_positions.new, mine.progress, srv.docs[1].reading_progress = 0.2, 0.4, 0.2, 0.4
+    run(ust, one)
+    check(srv.docs[1].reading_progress == 0.2, "file position: going back here is followed")
+    -- trouble, a missing file, and two with the same title
+    ust.data.file_positions.new, ust.data.reader_docs.new, srv.docs[1].reading_progress, srv.reader_down = nil, nil, 0.002, true
+    us = run(ust, one)
+    check(us and ust.data.file_positions.new == nil, "file position: trouble doesn't stop the sync")
+    srv.reader_down = nil
+    api.quick = true
+    local lists = srv.lists
+    run(ust, one, false)
+    check(srv.lists == lists and srv.docs[1].reading_progress == 0.002, "file position: no search in the quick sync")
+    api.quick = nil
+    table.insert(srv.docs, { id = "d3", title = newbook.title, reading_progress = 0 })
+    run(ust, one)
+    check(srv.docs[1].reading_progress == 0.002 and srv.docs[3].reading_progress == 0, "file position: two files with one title, neither touched")
+    table.remove(srv.docs)
+    ust.data.file_positions.new, ust.data.reader_docs.new = nil, "gone"
+    run(ust, one)
+    check(srv.docs[1].reading_progress == 0.2 and ust.data.reader_docs.new == "d1", "file position: file deleted and added again")
     w:close(); db:close()
 end
 

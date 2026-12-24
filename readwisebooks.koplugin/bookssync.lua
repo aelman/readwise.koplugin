@@ -12,6 +12,8 @@ State (a LuaSettings-like store with readSetting/saveSetting/flush):
   shelved = { [md5] = "finished" } once marked finished, so it's done only once
   uploads = { [md5] = { state, id, title, file, tries } } EPUBs sent to Readwise; state is
             "started", "processing", "done", "failed", or "have" (Readwise had a file already)
+  reader_docs = { [md5] = id } the book's file in Readwise Reader
+  file_positions = { [md5] = position } last one dealt with for that file (see syncFilePosition)
 
 @module readwisebooks.sync
 ]]
@@ -34,7 +36,8 @@ function Sync:new(opts)
     local o = setmetatable({}, self)
     for k, v in pairs(opts) do o[k] = v end
     o.now = o.now or os.time()
-    for _, key in ipairs{ "links", "sent", "shelved", "positions", "unsure", "jumps", "uploads" } do
+    for _, key in ipairs{ "links", "sent", "shelved", "positions", "unsure", "jumps", "uploads",
+            "reader_docs", "file_positions" } do
         if type(o.state:readSetting(key)) ~= "table" then o.state:saveSetting(key, {}) end
     end
     return o
@@ -315,14 +318,88 @@ function Sync:movedElsewhere(b, lb)
     return base ~= nil and type(lb.progress) == "number" and math.abs(lb.progress - base) >= 0.005
 end
 
+-- (unlike Match.normTitle this keeps subtitles, which can be all that tells volumes apart)
+local function plainTitle(t)
+    t = (t or ""):lower():gsub("‘", "'"):gsub("’", "'"):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "")
+    return t
+end
+
+--- The Reader document of a book's file: { id, reading_progress }.
+-- @return ok, document (nil if there's none, or several it could be) or error
+function Sync:readerDoc(b)
+    local ids = self:get("reader_docs")
+    if ids[b.md5] then
+        local ok, doc = self.api:getReaderDoc(ids[b.md5])
+        if not ok then return false, doc end
+        if doc then return true, doc end
+        ids[b.md5] = nil -- deleted: look for another
+    end
+    if self.api.quick then return false, "not_looked_up" end
+    if not self.reader_epubs then
+        local ok, list = self.api:listReaderEpubs()
+        if not ok then return false, list end
+        self.reader_epubs = list
+    end
+    local found
+    for _, doc in ipairs(self.reader_epubs) do
+        if doc.parent_id == nil and plainTitle(doc.title) == plainTitle(b.title) then
+            if found then return true, nil end
+            found = doc
+        end
+    end
+    if found then ids[b.md5] = found.id end
+    return true, found
+end
+
+--- Readwise Books keeps a book's progress apart from the position in its uploaded file, and
+-- the apps open the book at the latter: bring it to the position this device sent.
+-- Trouble here is only logged; it's tried again at the next sync.
+function Sync:syncFilePosition(b)
+    -- the Readwise Reader plugin sends the positions of its own documents
+    if b.kind ~= "epub" or b.from_reader then return end
+    local position, handled = self:get("positions")[b.md5], self:get("file_positions")
+    local before = handled[b.md5]
+    if type(position) ~= "number" or position <= 0.01 or position == before then return end
+    local ok, doc = self:readerDoc(b)
+    if not ok then
+        if doc ~= "not_looked_up" then logger.warn("Readwise Books: looking up the file's position failed", doc) end
+        return
+    end
+    if doc then
+        local there = type(doc.reading_progress) == "number" and doc.reading_progress or 0
+        -- further on than here, and not because we put it there: read in Reader, leave it
+        local read_there = there > position + 0.02 and there < 0.99
+            and not (before and math.abs(there - before) < 0.005)
+        if not read_there and math.abs(there - position) >= 0.005 then
+            local sent, err = self.api:setReaderProgress(doc.id, position)
+            if not sent then
+                logger.warn("Readwise Books: setting the file's position failed", err)
+                return
+            end
+        end
+    end
+    handled[b.md5] = position
+    self.state:flush()
+end
+
+--- True if this device's position is the book's latest, going by the library book just
+-- fetched (before anything is sent).
+function Sync:isLatestHere(b, lb)
+    if type(lb.progress) ~= "number" or lb.progress <= 0.01 then return true end
+    local base = self:get("positions")[b.md5]
+    return base ~= nil and math.abs(lb.progress - base) < 0.005
+end
+
 --- Send one linked book's sessions and shelf change.
 -- @return stats, or nil and an error
 function Sync:sendBook(b, lb)
     local stats, shelf_updates = { sessions = 0, books = 0, shelved = 0 }, {}
+    local latest = self:isLatestHere(b, lb)
     local ok, err = self:syncLinked(b, lb, stats, shelf_updates, function() return true end)
     if not ok then return nil, err end
     ok, err = self:applyShelves(shelf_updates, stats)
     if not ok then return nil, err end
+    if latest then self:syncFilePosition(b) end
     self.state:flush()
     return stats
 end
@@ -469,6 +546,7 @@ function Sync:checkUploads(books, by_id, stats)
             local done, err = self:adoptUpload(b, u.book, by_id)
             if not done then return nil, err end
             up.state = "done"
+            self:get("file_positions")[b.md5] = nil -- there's a file now
             table.insert(stats.uploaded, b.title)
         elseif status == "processing" or status == "ready" then
             up.state = "processing"
@@ -598,8 +676,10 @@ function Sync:run(progress)
             links[b.md5] = nil
             table.insert(stats.missing, b.title)
         elseif lb.status ~= "deleted" then
+            local latest = self:isLatestHere(b, lb)
             local done, err = self:syncLinked(b, lb, stats, shelf_updates, progress)
             if not done then return nil, err end
+            if latest then self:syncFilePosition(b) end
         end
     end
     local up_ok, up_err = self:applyShelves(shelf_updates, stats)
