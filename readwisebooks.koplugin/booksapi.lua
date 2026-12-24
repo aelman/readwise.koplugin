@@ -20,8 +20,10 @@ local USER_AGENT = "KOReader-Readwise-Books-Plugin/1.0"
 local API = {}
 API.__index = API
 
-function API:new(token)
-    return setmetatable({ token = token }, self)
+--- @param quick true for requests made while you're reading or the device is going to
+--   sleep: shorter timeouts, and no waiting when rate limited
+function API:new(token, quick)
+    return setmetatable({ token = token, quick = quick }, self)
 end
 
 local function urlencode(str)
@@ -42,7 +44,8 @@ end
 function API:request(method, path, body)
     if not self.token or self.token == "" then return false, "no_token", nil end
     local url = path:match("^https?://") and path or (BASE .. path)
-    for attempt = 1, MAX_RETRIES do
+    local tries = self.quick and 1 or MAX_RETRIES
+    for attempt = 1, tries do
         local sink = {}
         local headers = {
             ["Authorization"] = "Token " .. self.token,
@@ -56,7 +59,11 @@ function API:request(method, path, body)
             headers["Content-Length"] = tostring(#encoded)
             source = ltn12.source.string(encoded)
         end
-        socketutil:set_timeout(socketutil.LARGE_BLOCK_TIMEOUT, socketutil.LARGE_TOTAL_TIMEOUT)
+        if self.quick then
+            socketutil:set_timeout(5, 10)
+        else
+            socketutil:set_timeout(socketutil.LARGE_BLOCK_TIMEOUT, socketutil.LARGE_TOTAL_TIMEOUT)
+        end
         logger.dbg("Readwise Books API:", method, url)
         local code, resp_headers, status = socket.skip(1, http.request{
             url = url, method = method, headers = headers, source = source, sink = ltn12.sink.table(sink),
@@ -66,7 +73,7 @@ function API:request(method, path, body)
             logger.warn("Readwise Books API: network error", status or code)
             return false, "network_error", nil
         end
-        if code == 429 and attempt < MAX_RETRIES then
+        if code == 429 and attempt < tries then
             local wait = tonumber(resp_headers["retry-after"] or resp_headers["Retry-After"]) or 30
             socket.sleep(math.min(math.max(wait, 1), 90))
         else
@@ -84,6 +91,12 @@ function API:request(method, path, body)
     return false, "rate_limited", 429
 end
 
+--- JSON null fields become nil, so `field == nil` works.
+local function dropNulls(t)
+    for k, v in pairs(t) do if v == rapidjson.null then t[k] = nil end end
+    return t
+end
+
 --- All books in the library (follows pagination).
 -- @return ok, list_or_error
 function API:listBooks(params)
@@ -95,11 +108,27 @@ function API:listBooks(params)
     while url and pages < 50 do
         local ok, res = self:request("GET", url)
         if not ok then return false, res end
-        for _, b in ipairs(res.results or {}) do table.insert(all, b) end
+        for _, b in ipairs(res.results or {}) do table.insert(all, dropNulls(b)) end
         url = type(res.next) == "string" and res.next ~= "" and res.next or nil
         pages = pages + 1
     end
     return true, all
+end
+
+--- One book of the library. Returns ok, book (nil if it's no longer there) or error.
+function API:getBook(id)
+    local ok, res = self:request("GET", "/books" .. API.buildQuery({ ids = id }))
+    if not ok then return false, res end
+    local b = (res.results or {})[1]
+    return true, b and b.id == id and dropNulls(b) or nil
+end
+
+--- A book's sessions that started after `started_after` (ISO time), at most 100.
+function API:listSessions(book_id, started_after)
+    local ok, res = self:request("GET", "/sessions" .. API.buildQuery({ book_ids = book_id,
+        started_after = started_after, limit = 100 }))
+    if not ok then return false, res end
+    return true, res.results or {}
 end
 
 --- POST/PATCH a batch endpoint in chunks of `size`; returns ok, per-item results (in order).

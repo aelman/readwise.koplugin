@@ -14,6 +14,7 @@ local ConfirmBox = require("ui/widget/confirmbox")
 local DataStorage = require("datastorage")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
+local Event = require("ui/event")
 local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
 local LuaSettings = require("luasettings")
@@ -93,39 +94,58 @@ local function readerFolder()
     return home .. "/Readwise"
 end
 
+--- The open book's position (0-1), or nil.
+function ReadwiseBooks:currentPercent()
+    if not (self.ui and self.ui.document) then return nil end
+    local view = self.ui.paging or self.ui.rolling
+    return view and view:getLastPercent()
+end
+
+function ReadwiseBooks:openFile()
+    return self.ui and self.ui.document and self.ui.document.file
+end
+
+--- One book file as { md5, file, title, authors, ... } (see localBooks), or nil if it isn't
+-- one we sync.
+function ReadwiseBooks:localBook(file, skip_dir)
+    local ext = file and util.getFileNameSuffix(file):lower()
+    local from_reader = file and file:sub(1, #skip_dir) == skip_dir
+    if not file or not ReadwiseBooks.FORMATS[ext]
+            or (from_reader and ext ~= "epub" and ext ~= "pdf")
+            or lfs.attributes(file, "mode") ~= "file" then
+        return nil
+    end
+    local open = file == self:openFile()
+    -- KOReader's statistics use the fingerprint saved in the book's settings when it was
+    -- first opened (it stays the same if the file is replaced later)
+    local ds = open and self.ui.doc_settings or require("docsettings"):open(file)
+    local md5 = ds:readSetting("partial_md5_checksum") or util.partialMD5(file)
+    if not md5 then return nil end
+    local props = ds:readSetting("doc_props") or {}
+    local summary = ds:readSetting("summary") or {}
+    return {
+        md5 = md5, file = file,
+        title = props.display_title or props.title,
+        authors = props.authors and props.authors:gsub("\n", ", ") or nil,
+        isbns = Match.isbnsFrom(props.identifiers),
+        complete = summary.status == "complete",
+        percent = open and self:currentPercent() or ds:readSetting("percent_finished"),
+        from_reader = from_reader or nil, kind = ext,
+    }
+end
+
 --- Books from KOReader's history: { md5, file, title, authors, isbns, complete, percent, from_reader, kind }
 -- From the Readwise Reader folder, only EPUBs and PDFs count (articles are left out); they're
 -- marked from_reader, so EPUBs are added to Readwise Books and PDFs synced only if already there.
 function ReadwiseBooks:localBooks()
-    local DocSettings = require("docsettings")
     local ReadHistory = require("readhistory")
     local skip_dir = readerFolder() .. "/"
     local out, seen = {}, {}
     for _, item in ipairs(ReadHistory.hist or {}) do
         local file = item.file
-        local ext = file and util.getFileNameSuffix(file):lower()
-        local from_reader = file and file:sub(1, #skip_dir) == skip_dir
-        if file and not seen[file] and ReadwiseBooks.FORMATS[ext]
-                and (not from_reader or ext == "epub" or ext == "pdf")
-                and lfs.attributes(file, "mode") == "file" then
+        if file and not seen[file] then
             seen[file] = true
-            -- KOReader's statistics use the fingerprint saved in the book's settings when it was
-            -- first opened (it stays the same if the file is replaced later)
-            local ds = DocSettings:open(file)
-            local md5 = ds:readSetting("partial_md5_checksum") or util.partialMD5(file)
-            if md5 then
-                local props = ds:readSetting("doc_props") or {}
-                local summary = ds:readSetting("summary") or {}
-                table.insert(out, {
-                    md5 = md5, file = file,
-                    title = props.display_title or props.title,
-                    authors = props.authors and props.authors:gsub("\n", ", ") or nil,
-                    isbns = Match.isbnsFrom(props.identifiers),
-                    complete = summary.status == "complete",
-                    percent = ds:readSetting("percent_finished"),
-                    from_reader = from_reader or nil, kind = ext,
-                })
-            end
+            table.insert(out, self:localBook(file, skip_dir)) -- (nil adds nothing)
         end
     end
     return out
@@ -236,7 +256,10 @@ function ReadwiseBooks:syncNow()
     NetworkMgr:runWhenOnline(function()
         Trapper:wrap(function()
             local sync, db = self:newSync()
-            local stats, err = sync:run(function(text) return Trapper:info(text) end)
+            self.syncing = true
+            local ok, stats, err = pcall(sync.run, sync, function(text) return Trapper:info(text) end)
+            self.syncing = nil
+            if not ok then stats, err = nil, stats end
             if db then db:close() end
             Trapper:reset()
             if stats then
@@ -250,6 +273,7 @@ end
 
 --- Quiet sync after closing a book, when Wi-Fi is already on.
 function ReadwiseBooks:onCloseDocument()
+    self:cancelWakeCheck()
     if not state():readSetting("sync_on_close", true) or state():readSetting("since") == nil then return end
     if not self:token() then return end
     local file = self.ui and self.ui.document and self.ui.document.file
@@ -267,6 +291,142 @@ function ReadwiseBooks:onCloseDocument()
             logger.warn("Readwise Books: sync after closing failed", stats)
         end
     end)
+end
+
+-- Position from Readwise Books, sleep and wake ---------------------------------
+
+local function isOnline() return NetworkMgr:isConnected() and NetworkMgr:isOnline() end
+
+--- Whether reading may be sent without you asking for a sync.
+local function autoSend()
+    return state():readSetting("sync_on_close", true) and state():readSetting("since") ~= nil
+end
+
+--- The Readwise Reader plugin asks about positions in the documents it downloaded.
+function ReadwiseBooks:readerPluginAsks()
+    local reader = self.ui.readwise
+    return reader and reader.currentEntry and reader:currentEntry() ~= nil
+end
+
+--- The open book, if it's matched to one in Readwise Books: its fingerprint and link.
+function ReadwiseBooks:openLink()
+    local file = self:openFile()
+    if not file or not ReadwiseBooks.FORMATS[util.getFileNameSuffix(file):lower()] then return nil end
+    local md5 = self.ui.doc_settings and self.ui.doc_settings:readSetting("partial_md5_checksum")
+    local link = md5 and (state():readSetting("links") or {})[md5]
+    if link and link.book_id then return md5, link end
+    return nil
+end
+
+--- Compare the open book with Readwise Books, and send its new reading.
+-- @param when "open": only ask about a newer position; "wake": send, then ask;
+--   "sleep": send, unless the position changed elsewhere (then you're asked after waking)
+function ReadwiseBooks:checkBook(when)
+    local md5, link = self:openLink()
+    if not md5 or self.asking or self.syncing or not self:token() or not isOnline() then return end
+    local ask = when ~= "sleep" and not self:readerPluginAsks()
+    local send = when ~= "open" and autoSend()
+    if not ask and not send then return end
+    if send or when == "open" then self:flushStats() end
+
+    local db = Stats.open(DataStorage:getSettingsDir() .. "/statistics.sqlite3")
+    local file = self:openFile()
+    local remote, percent
+    local ok, err = pcall(function()
+        local sync = Sync:new{
+            api = API:new(self:token(), true), state = state(), db = db, device = deviceInfo(),
+            local_books = { self:localBook(file, readerFolder() .. "/") },
+            update_shelves = state():readSetting("update_shelves") ~= false,
+        }
+        local book = sync:books()[1] -- nil without reading statistics
+        local got, lb = sync.api:getBook(link.book_id)
+        if not got or not lb or lb.status == "deleted" then return end
+        self.last_check = os.time()
+        percent = self:currentPercent()
+        if when == "sleep" and not self:readerPluginAsks() and sync:movedElsewhere({ md5 = md5 }, lb) then return end
+        if ask then remote = sync:newerPosition(book or { md5 = md5 }, lb, percent) end
+        if send and book and #sync:pending(book) > 0 then
+            sync:sendBook(book, lb)
+            if remote then
+                -- what Readwise makes of both positions, so it isn't taken for news next time
+                local again, after = sync.api:getBook(link.book_id)
+                if again and after and type(after.progress) == "number" then
+                    sync:get("positions")[md5] = after.progress
+                    state():flush()
+                end
+            end
+        end
+    end)
+    if db then db:close() end
+    if not ok then logger.warn("Readwise Books: checking the open book failed", err) end
+    if ok and remote then self:askPosition(file, remote, percent) end
+end
+
+function ReadwiseBooks:askPosition(file, remote, percent)
+    local function pct(v) return math.floor(v * 100 + 0.5) .. "%" end
+    self.asking = true
+    UIManager:show(ConfirmBox:new{
+        text = T(_("Readwise Books is at %1 in this book. You're at %2 here.\n\nGo to %1?"), pct(remote), pct(percent)),
+        ok_text = _("Go"),
+        cancel_text = _("Stay here"),
+        ok_callback = function()
+            self.asking = nil
+            if self:openFile() ~= file then return end
+            self:onReadwiseJump(self:currentPercent())
+            self.ui:handleEvent(Event:new("GotoPercent", remote * 100))
+        end,
+        cancel_callback = function() self.asking = nil end,
+    })
+end
+
+--- About to jump to a position from Readwise (also sent by the Readwise Reader plugin).
+function ReadwiseBooks:onReadwiseJump(percent)
+    local md5 = self.ui.doc_settings and self.ui.doc_settings:readSetting("partial_md5_checksum")
+    if md5 and percent and self:openFile() and ReadwiseBooks.FORMATS[util.getFileNameSuffix(self:openFile()):lower()] then
+        Sync:new{ state = state() }:addJump(md5, percent)
+    end
+end
+
+-- Wi-Fi takes a while to come back after waking, and KOReader isn't always told when it
+-- does (on Kindle the system reconnects by itself): seconds to wait before each look
+local WAKE_WAITS = { 3, 3, 5, 10, 20, 30 }
+
+function ReadwiseBooks:cancelWakeCheck()
+    if self.wake_check then
+        UIManager:unschedule(self.wake_check)
+        self.wake_check = nil
+    end
+end
+
+function ReadwiseBooks:checkWhenOnline(try)
+    self:cancelWakeCheck()
+    if not WAKE_WAITS[try] then return end
+    self.wake_check = function()
+        self.wake_check = nil
+        if not self:openLink() then return end
+        if isOnline() then self:checkBook("wake") else self:checkWhenOnline(try + 1) end
+    end
+    UIManager:scheduleIn(WAKE_WAITS[try], self.wake_check)
+end
+
+function ReadwiseBooks:onReaderReady()
+    -- let the page show first; the check can take a moment
+    if self:openLink() then UIManager:scheduleIn(1, function() self:checkBook("open") end) end
+end
+
+function ReadwiseBooks:onSuspend()
+    self:cancelWakeCheck()
+    -- the device may sleep any moment, so this can't be left for later
+    if self:openLink() then self:checkBook("sleep") end
+end
+
+function ReadwiseBooks:onResume()
+    if self:openLink() then self:checkWhenOnline(1) end
+end
+
+function ReadwiseBooks:onNetworkConnected()
+    -- also sent at startup and after "Sync now" turned Wi-Fi on
+    if self:openLink() and os.time() - (self.last_check or 0) > 20 then self:checkWhenOnline(1) end
 end
 
 -- Match books ---------------------------------------------------------------
@@ -414,7 +574,7 @@ function ReadwiseBooks:addToMainMenu(menu_items)
                         end,
                     },
                     {
-                        text = _("Sync after closing a book (when Wi-Fi is on)"),
+                        text = _("Sync after closing a book and before sleep (when Wi-Fi is on)"),
                         checked_func = function() return state():readSetting("sync_on_close", true) end,
                         callback = function()
                             state():saveSetting("sync_on_close", not state():readSetting("sync_on_close", true))

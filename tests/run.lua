@@ -482,5 +482,49 @@ for name in pairs(rc.coll) do if name:find("^Readwise") then left = left + 1 end
 check(left == 0 and rc.coll.favorites ~= nil, "collections: all ours removed when off, favorites kept")
 check(Coll.update(lib, {}, L, N) == nil, "collections: old KOReader API detected")
 
+-- newer position from Reader
+local p = { id = "POS", reading_progress = 0.3, progress_base = 0.3 }
+lib:allDocs()[p.id] = p
+check(sync:newerPosition(p, 0.3, 0.3) == nil, "position: unchanged, no question")
+check(sync:newerPosition(p, 0.3, 0.62) == 0.62, "position: Reader moved on, asks")
+check(p.reading_progress == 0.62, "position: shown progress updated")
+check(sync:newerPosition(p, 0.3, 0.62) == nil, "position: asked only once")
+check(sync:newerPosition(p, 0.3, 0.2) == 0.2, "position: moved back in Reader, asks")
+check(sync:newerPosition(p, 0.41, 0.4) == nil, "position: same place apart from rounding")
+p.reading_progress = 0.7 -- from a sync, now offline
+check(sync:newerPosition(p, 0.4) == 0.7, "position: offline, uses the last sync")
+check(sync:newerPosition(p, 0.4, 0) == nil, "position: Reader at the start, no question")
+p.progress_base, p.reading_progress = 0.3, 0.5
+lib:setQueue({})
+lib:queueUpdate(p.id, { reading_progress = 0.5, location = "later" })
+check(sync:newerPosition(p, 0.5) == nil and p.progress_base == 0.3, "position: unsent progress isn't mistaken for Reader's")
+check(sync:newerPosition(p, 0.5, 0.3) == nil, "position: unsent progress is ahead of Reader")
+check(sync:newerPosition(p, 0.5, 0.8) == 0.8 and p.reading_progress == 0.5, "position: both moved, asks")
+lib:dropQueuedProgress(p.id)
+check(#lib:queue() == 1 and lib:queue()[1].fields.location == "later" and not lib:queuedProgress(p.id), "position: going there drops unsent progress only")
+lib:queueUpdate(p.id, { reading_progress = 0.9 })
+sync:flushQueue()
+check(p.progress_base == 0.9 and sync:newerPosition(p, 0.9, 0.9) == nil, "position: our own sent progress isn't news")
+lib:queueUpdate(p.id, { reading_progress = 0.95 })
+lib:dropQueuedProgress(p.id)
+check(#lib:queue() == 0, "position: empty update removed from queue")
+-- before sleep
+p.progress_base = 0.4
+lib:queueUpdate(p.id, { reading_progress = 0.5, location = "later" })
+check(sync:sendPosition(p, nil) == false, "sleep: not sent if Reader can't be checked")
+check(sync:sendPosition(p, 0.7) == false and lib:queuedProgress(p.id) == 0.5, "sleep: not sent over a newer Reader position")
+check(sync:newerPosition(p, 0.5, 0.7) == 0.7, "wake: asked about it instead")
+p.progress_base = 0.4
+server.fail_network = true
+check(sync:sendPosition(p, 0.4) == false and lib:queuedProgress(p.id) == 0.5, "sleep: kept if sending fails")
+server.fail_network = false
+check(sync:sendPosition(p, 0.4) == true and p.progress_base == 0.5 and lib:queuedProgress(p.id) == nil, "sleep: position sent")
+check(#lib:queue() == 1 and lib:queue()[1].fields.location == "later", "sleep: other changes stay queued")
+check(sync:sendPosition(p, 0.5) == false, "sleep: nothing new, nothing sent")
+lib:setQueue({})
+p.progress_base = nil
+check(sync:newerPosition(p, 0.2, 0.6) == 0.6, "position: first check after an upgrade asks if different")
+lib:removeDoc(p.id)
+
 print(failures == 0 and "ALL PASSED" or (failures .. " FAILED"))
 os.exit(failures == 0 and 0 or 1)

@@ -160,6 +160,27 @@ function Library:queueUpdate(id, fields)
     self:flush()
 end
 
+--- The progress waiting to be sent for a document, or nil.
+function Library:queuedProgress(id)
+    for _, item in ipairs(self.store.data.queue) do
+        if item.op == "update" and item.id == id then return item.fields.reading_progress end
+    end
+    return nil
+end
+
+--- Forget the progress waiting to be sent for a document (other changes stay queued).
+function Library:dropQueuedProgress(id)
+    local queue = self.store.data.queue
+    for i = #queue, 1, -1 do
+        local item = queue[i]
+        if item.op == "update" and item.id == id then
+            item.fields.reading_progress = nil
+            if next(item.fields) == nil then table.remove(queue, i) end
+        end
+    end
+    self:flush()
+end
+
 function Library:queueHighlight(id, key, text, note, datetime)
     local queue = self.store.data.queue
     for _, item in ipairs(queue) do

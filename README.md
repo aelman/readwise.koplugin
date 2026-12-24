@@ -4,7 +4,7 @@ A KOReader plugin that puts your [Readwise Reader](https://readwise.io/read) lib
 
 - **Downloads** documents from Inbox / Later / Shortlist (and Archive, if you turn it on) for offline reading. Articles become clean HTML files with their images, and Readwise's preview image becomes the cover you see in the file browser. PDFs and EPUBs are downloaded as the original files.
 - **Archives or moves** documents in Readwise from the Kindle.
-- **Syncs reading progress** both ways. When you open an article, it resumes where you left off in Reader. When you close it, your Kindle position is sent back.
+- **Syncs reading progress** both ways. The first time you open an article, it resumes where you left off in Reader. After that, if you've read on in Reader or on another device, it asks whether to go to that position, both when you open the article and when the Kindle wakes up with it open. When you close it or the Kindle goes to sleep, your Kindle position is sent back.
 - **Adds KOReader collections** for each location ("Readwise · Later") and each Readwise tag ("Readwise · #news"), kept in the same order as Readwise.
 - **Sends highlights and notes** you make in KOReader to Readwise. They're attached to the Reader document when the text matches exactly; otherwise they go in as normal Readwise highlights.
 
@@ -64,7 +64,7 @@ For example, a two-finger swipe down for **Readwise: browse Later** opens your L
 - **Download PDFs and EPUBs**: on by default.
 - **Archive in Readwise when marked finished**: on by default. When you mark a document "Finished" (at the end of the book, or from the book status screen), it's archived in Readwise.
 - **Delete local copy when archived**: on by default. Archived documents are removed from the Kindle on the next sync. The open document is never deleted.
-- **Send progress and highlights on close**: on by default. If Wi-Fi is already on, changes are sent when you close a document; otherwise they wait for the next sync.
+- **Send progress and highlights on close**: on by default. If Wi-Fi is already on, changes are sent when you close a document, and your position when the Kindle goes to sleep; otherwise they wait for the next sync, or until the Kindle wakes up with the document open and Wi-Fi on.
 - **Images › Download images**: on by default. Images are saved next to the articles in a hidden `.images` folder. Articles already on the Kindle get their images at the next sync, unless you've opened them in KOReader (rewriting them would move your highlights and position). Adding images to existing articles is limited to 5 minutes per sync; the rest are done at the following sync.
 - **Images › Covers from Readwise**: on by default. Each article gets a KOReader cover made from its Readwise preview image, with the site name and title underneath (grayscale on e-ink screens), shown in the file browser and collections when you use a view with covers (top menu › file cabinet › Display mode). Articles without a usable preview image, and emails and newsletters (unless their images are on), get a placeholder instead: a block of gray (color on color screens) with the site's first letter, and the same title underneath. A placeholder is replaced if Readwise gets an image for the article later. A cover you chose yourself is never replaced, and if you remove a cover it isn't added again. PDFs and EPUBs keep their own covers.
 - **Images › Also in emails and newsletters**: off by default. Newsletter images often include trackers that tell the sender when you opened the email, so they're only downloaded (images and covers) if you turn this on.
@@ -77,6 +77,9 @@ For example, a two-finger swipe down for **Readwise: browse Later** opens your L
 - Images: at most 60 images and 10 MB per article, 3 MB per image, and 4.5 megapixels per image, so the Kindle can open them. Icons and tracking pixels are skipped. Images that can't be downloaded are left out.
 - Collections can't mirror Reader's Home screen sections: the Readwise API doesn't expose saved views or the Home screen layout. Tags are the closest thing, so if a Home section is based on a tag, its "#tag" collection holds the same documents.
 - Readwise tags are case-sensitive, so "AI" and "ai" become two collections.
+- Reader's position is looked up when you open a document (with Wi-Fi off, the position from the last sync is used) and after the Kindle wakes up or reconnects with a document open. The plugin doesn't turn Wi-Fi on itself: after waking, it looks for a connection for about a minute, so the question can appear a little after you start reading. Each new position is offered once.
+- When the Kindle goes to sleep with Wi-Fi on, your position is sent only if Reader's hasn't changed in the meantime. If it has, you're asked after waking, before anything is sent.
+- If you close a document while offline, its position is sent at the next sync and replaces Reader's, even if you read on elsewhere in the meantime.
 - Readwise doesn't accept progress for PDFs, so PDF progress stays on the device.
 - Videos, and other items with no text, can't be downloaded.
 - Readwise allows about 20 list requests a minute. If you hit that limit, the plugin waits and retries, so a sync with "All" documents per location (or Archive on) can take a long time. A library of about 2,000 documents is roughly 130 MB as HTML, plus images (about 1 MB per article).
@@ -89,6 +92,8 @@ For example, a two-finger swipe down for **Readwise: browse Later** opens your L
 
 It works with the books you open in KOReader: EPUB, PDF, MOBI/AZW3 without DRM, and so on. KOReader can't open Kindle Store books (they're DRM-protected), so reading in Amazon's own reader isn't covered here. Readwise Books can import that from Kindle itself. From the Readwise Reader plugin's `Readwise` folder, **EPUBs** count as books: one that isn't in your Readwise Books library yet is added to it (Currently reading, started when you first opened it), and its reading is sent. **PDFs** there are synced only if they're already in your Readwise Books library, since many are papers or reports rather than books. Articles are always left out. Readwise doesn't pass Reader progress on to Readwise Books, so nothing is counted twice.
 
+It also picks up your place from elsewhere: if you've read on in the Readwise Books app or on another device, it asks whether to go to that position when you open the book, and when the Kindle wakes up with it open. This works for books matched to one in your Readwise Books library, with Wi-Fi on. For documents from the `Readwise` folder, the Readwise Reader plugin asks instead.
+
 **Needs:** KOReader's **Reading statistics** plugin turned on (it is by default), since that's where the reading times come from, and a Readwise account with Readwise Books.
 
 **Set up:** if the Readwise Reader plugin already has your access token, there's nothing to do. Otherwise go to **Tools › Readwise Books › Settings › Set access token**.
@@ -97,11 +102,14 @@ It works with the books you open in KOReader: EPUB, PDF, MOBI/AZW3 without DRM, 
 
 - **Sync now** sends new reading sessions. The first time, it asks whether to send your earlier reading history from KOReader's statistics too, or only sessions from now on.
 - **Match books** lists your books in KOReader and whether each is matched to a book in your Readwise Books library. Books are matched automatically by ISBN (from the EPUB's metadata) or by exact title and author. For a book that isn't matched, tap it to choose the right book from your library, add it to Readwise Books, or not sync it at all. Other than EPUBs from the `Readwise` folder, books are never added to your library unless you choose to.
-- **Settings:** moving books between shelves (on by default), syncing right after you close a book when Wi-Fi is on (on by default), and the access token.
+- **Settings:** moving books between shelves (on by default), syncing right after you close a book or the Kindle goes to sleep, when Wi-Fi is on (on by default), and the access token.
 
 Notes:
 
 - A session is a stretch of reading without a break of 15 minutes or more. Sessions shorter than a minute are left out. A session ends where you picked up next time (or, for the latest one, where the book is open now), so a quick look at the notes or the last page doesn't count as progress.
+- Going to a position from Readwise doesn't count as reading progress.
+- Reading is sent when the Kindle goes to sleep, so a long read with the Kindle asleep in between shows up as several sessions.
+- If the connection drops while sessions are being sent, the plugin checks which ones Readwise recorded before sending again, so none are counted twice.
 - If Readwise recognizes a book being added as one you already have (say, under another title), it links to that one and keeps its shelf and dates.
 - Each session is sent once; the plugin remembers what it sent. If you delete a session in Readwise Books, it isn't sent again.
 - The Readwise Books API is marked experimental by Readwise, so it may change.
@@ -110,7 +118,7 @@ Notes:
 
 | File | Purpose |
 |---|---|
-| `main.lua` | Menus, browsing, reader hooks (resume position, progress/highlights on close) |
+| `main.lua` | Menus, browsing, reader hooks (resume position, progress/highlights on close, sleep and wake) |
 | `readwisesync.lua` | Sync engine: download, offline queue, highlight push (no UI code) |
 | `readwiseapi.lua` | Readwise Reader v3 / Readwise v2 HTTP client with rate-limit retry |
 | `readwiselibrary.lua` | Persistent settings, document index and queue |
@@ -122,7 +130,7 @@ Readwise Books plugin (`readwisebooks.koplugin/`):
 
 | File | Purpose |
 |---|---|
-| `main.lua` | Menus, matching screen, finding books in KOReader's history |
+| `main.lua` | Menus, matching screen, finding books in KOReader's history, position question, sleep and wake |
 | `bookssync.lua` | Sync: matching, sending sessions, shelf changes (no UI code) |
 | `booksstats.lua` | Reads KOReader's reading statistics and groups them into sessions |
 | `booksmatch.lua` | ISBN checks and title/author matching |

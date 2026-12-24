@@ -568,9 +568,12 @@ function Readwise:onReadwiseSync()
         Trapper:wrap(function()
             -- save any pending progress/highlights for the open document first
             if self:currentEntry() then self:collectCurrent() end
-            local stats, err = self:getSync():syncAll(function(text)
-                return Trapper:info(text)
+            self.syncing = true
+            local ok, stats, err = pcall(function()
+                return self:getSync():syncAll(function(text) return Trapper:info(text) end)
             end)
+            self.syncing = nil
+            if not ok then stats, err = nil, stats end
             Trapper:clear()
             if not stats then
                 if err ~= "aborted" then
@@ -822,25 +825,144 @@ end
 function Readwise:onReaderReady()
     local entry = self:currentEntry()
     if not entry then return end
-    -- baseline position, taken after any resume jump has happened
-    UIManager:scheduleIn(0.5, function()
-        if self.ui.document then self.opened_percent = self:getLastPercent() end
-    end)
+    self:rememberOpenedPercent()
     if not entry.progress_applied then
         entry.progress_applied = true
-        self.lib:flush()
         local local_percent = self.ui.doc_settings and self.ui.doc_settings:readSetting("percent_finished")
         local remote = entry.reading_progress or 0
+        if not self.lib:queuedProgress(entry.id) then
+            -- no local position to lose: resume without asking
+            entry.progress_base = entry.reading_progress
+        end
         if remote > 0.01 and remote < 0.99 and (not local_percent or local_percent < 0.01) then
             UIManager:nextTick(function()
-                self.ui:handleEvent(Event:new("GotoPercent", remote * 100))
+                self:jumpTo(remote)
                 notify(T(_("Resumed at %1 from Readwise"), math.floor(remote * 100) .. "%"))
             end)
         end
+        self.lib:flush()
+    end
+    -- let the page show first; the check can take a moment
+    UIManager:scheduleIn(1, function() self:checkPosition(true) end)
+end
+
+--- Baseline position, taken after any jump has happened.
+function Readwise:rememberOpenedPercent()
+    UIManager:scheduleIn(0.5, function()
+        if self.ui.document then self.opened_percent = self:getLastPercent() end
+    end)
+end
+
+--- Go to a position (0-1) that came from Readwise.
+function Readwise:jumpTo(position)
+    -- lets the Readwise Books plugin know this isn't reading progress
+    self.ui:handleEvent(Event:new("ReadwiseJump", self:getLastPercent()))
+    self.ui:handleEvent(Event:new("GotoPercent", position * 100))
+end
+
+local function isOnline() return NetworkMgr:isConnected() and NetworkMgr:isOnline() end
+
+--- Reader's position in `entry` right now, or nil if it can't be looked up.
+function Readwise:fetchPosition(entry)
+    if not self:hasToken() or not isOnline() then return nil end
+    local ok, res = pcall(function() return API:new(self.lib:get("token")):getProgress(entry.id) end)
+    if ok then return res end
+    logger.warn("Readwise: position check failed", res)
+    return nil
+end
+
+--- If you read on (or went back) in Reader or on another device, ask whether to go there.
+-- @param opening true when the document was just opened. Otherwise (after waking or
+--   reconnecting) the position here is sent too, once Reader's has been checked.
+function Readwise:checkPosition(opening)
+    local entry = self:currentEntry()
+    if not entry or self.asking or self.syncing then return end
+    if not opening then self:collectCurrent() end
+    local fetched = self:fetchPosition(entry)
+    if not opening and not fetched then return end
+    if fetched then self.last_check = os.time() end
+
+    local percent = self:getLastPercent()
+    local remote = self:getSync():newerPosition(entry, percent, fetched)
+    if not opening then self.opened_percent = percent end
+    local function send()
+        if not opening and self.lib:get("sync_on_close") then self:flushIfOnline(false) end
+    end
+    if not remote then return send() end
+
+    local function pct(v) return math.floor(v * 100 + 0.5) .. "%" end
+    self.asking = true
+    UIManager:show(ConfirmBox:new{
+        text = T(_("Readwise Reader is at %1 in this document. You're at %2 here.\n\nGo to %1?"), pct(remote), pct(percent)),
+        ok_text = _("Go"),
+        cancel_text = _("Stay here"),
+        ok_callback = function()
+            self.asking = nil
+            if self:currentEntry() ~= entry then return end
+            self.lib:dropQueuedProgress(entry.id)
+            entry.reading_progress = remote
+            self.lib:flush()
+            self:jumpTo(remote)
+            self:rememberOpenedPercent()
+            send()
+        end,
+        cancel_callback = function()
+            self.asking = nil
+            send()
+        end,
+    })
+end
+
+-- Sleep and wake ------------------------------------------------------------
+
+-- Wi-Fi takes a while to come back after waking, and KOReader isn't always told when it
+-- does (on Kindle the system reconnects by itself): seconds to wait before each look
+local WAKE_WAITS = { 2, 3, 5, 10, 20, 30 }
+
+function Readwise:cancelWakeCheck()
+    if self.wake_check then
+        UIManager:unschedule(self.wake_check)
+        self.wake_check = nil
     end
 end
 
+function Readwise:checkWhenOnline(try)
+    self:cancelWakeCheck()
+    if not WAKE_WAITS[try] then return end
+    self.wake_check = function()
+        self.wake_check = nil
+        if not self:currentEntry() then return end
+        if isOnline() then self:checkPosition() else self:checkWhenOnline(try + 1) end
+    end
+    UIManager:scheduleIn(WAKE_WAITS[try], self.wake_check)
+end
+
+function Readwise:onSuspend()
+    self:cancelWakeCheck()
+    local entry = self:currentEntry()
+    if not entry then return end
+    -- the device may sleep any moment, so nothing here can be left for later
+    local ok, err = pcall(function()
+        self:collectCurrent()
+        if self.asking or self.syncing or not self.lib:get("sync_on_close") then return end
+        if self.lib:queuedProgress(entry.id) then
+            self:getSync():sendPosition(entry, self:fetchPosition(entry))
+        end
+    end)
+    if not ok then logger.warn("Readwise: saving position before sleep failed", err) end
+end
+
+function Readwise:onResume()
+    if self:currentEntry() then self:checkWhenOnline(1) end
+end
+
+function Readwise:onNetworkConnected()
+    -- also sent at startup and after "Sync now" turned Wi-Fi on
+    if self:currentEntry() and os.time() - (self.last_check or 0) > 20 then self:checkWhenOnline(1) end
+end
+
 function Readwise:onCloseDocument()
+    self:cancelWakeCheck()
     if not self:currentEntry() then return end
     local ok, err = pcall(function() self:collectCurrent() end)
     if not ok then logger.warn("Readwise: collect on close failed", err) end

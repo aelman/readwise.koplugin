@@ -6,6 +6,9 @@ State (a LuaSettings-like store with readSetting/saveSetting/flush):
   links  = { [md5] = { book_id, title, how } | { skip = true } }
   sent   = { [md5] = end time (seconds) of the last session sent }
   since  = send only sessions that started after this (nil until you choose)
+  positions = { [md5] = Readwise Books' position (0-1) this device last sent or saw }
+  unsure = { [md5] = { {started, ended}, ... } } sent without getting an answer
+  jumps  = { [md5] = { {time, percent}, ... } } jumps to a position from Readwise
   shelved = { [md5] = "finished" } once marked finished, so it's done only once
 
 @module readwisebooks.sync
@@ -26,7 +29,7 @@ function Sync:new(opts)
     local o = setmetatable({}, self)
     for k, v in pairs(opts) do o[k] = v end
     o.now = o.now or os.time()
-    for _, key in ipairs{ "links", "sent", "shelved" } do
+    for _, key in ipairs{ "links", "sent", "shelved", "positions", "unsure", "jumps" } do
         if type(o.state:readSetting(key)) ~= "table" then o.state:saveSetting(key, {}) end
     end
     return o
@@ -65,8 +68,24 @@ end
 --- Sessions of `book` not sent yet.
 function Sync:pending(book)
     if not self.db then return {} end
-    local after = math.max(self:get("since") or 0, self:get("sent")[book.md5] or 0)
-    local sessions = Stats.group(Stats.rows(self.db, book.stats_id, after), book.percent)
+    -- "- 1": a page that starts the second the last session ended isn't sent yet
+    local sent = self:get("sent")[book.md5] or 0
+    local after = math.max(self:get("since") or 0, sent - 1)
+    local rows = Stats.rows(self.db, book.stats_id, after)
+    -- jumps to a position from Readwise split the reading: the part before ends where you were
+    local sessions, first = {}, 1
+    local function add(last, percent)
+        local part = {}
+        for i = first, last do table.insert(part, rows[i]) end
+        for _, s in ipairs(Stats.group(part, percent)) do table.insert(sessions, s) end
+        first = last + 1
+    end
+    for _, jump in ipairs(self:get("jumps")[book.md5] or {}) do
+        local last = first - 1
+        while rows[last + 1] and rows[last + 1].start_time <= jump.time do last = last + 1 end
+        if last >= first then add(last, jump.percent) end
+    end
+    add(#rows, book.percent)
     -- skip any that overlap one already sent (a session still going on when it was sent)
     local out = {}
     for _, s in ipairs(sessions) do
@@ -153,6 +172,160 @@ end
 
 local START_SHELVES = { unsorted = true, interested = true, want_to_read = true, paused = true }
 
+--- After a send without an answer: count the sessions Readwise did record as sent
+-- (sending a session again would record it twice).
+-- @return true, or nil and an error if it can't be checked now
+function Sync:settleUnsure(b, lb)
+    local unsure = self:get("unsure")[b.md5]
+    if not unsure then return true end
+    local ok, list = self.api:listSessions(lb.id, iso(unsure[1].started - 1))
+    if not ok then return nil, list end
+    local recorded = {}
+    for _, s in ipairs(list) do
+        if type(s.started_at) == "string" then recorded[s.started_at:sub(1, 19)] = true end
+    end
+    local sent = self:get("sent")
+    for _, u in ipairs(unsure) do
+        if recorded[iso(u.started):sub(1, 19)] then sent[b.md5] = math.max(sent[b.md5] or 0, u.ended) end
+    end
+    self:get("unsure")[b.md5] = nil
+    self.state:flush()
+    return true
+end
+
+--- Send a linked book's new sessions, and note the shelf it should move to.
+-- @return true, or nil and an error
+function Sync:syncLinked(b, lb, stats, shelf_updates, progress)
+    local sent, shelved = self:get("sent"), self:get("shelved")
+    local checked, check_err = self:settleUnsure(b, lb)
+    if not checked then return nil, check_err end
+    local sessions = self:pending(b)
+    if #sessions > 0 then
+        if progress(string.format("Sending %d reading sessions\n%s", #sessions, b.title)) == false then
+            self.state:flush()
+            return nil, "aborted"
+        end
+        local items = {}
+        for _, s in ipairs(sessions) do
+            table.insert(items, {
+                book_id = lb.id, format = "ebook",
+                started_at = iso(s.started_at), ended_at = iso(s.ended_at),
+                paused_seconds = s.paused_seconds,
+                percent_at_start = s.percent_at_start or 0,
+                percent_at_end = s.percent_at_end or s.percent_at_start or 0,
+                device = self.device,
+            })
+        end
+        -- if the answer never arrives, they may have been recorded: remember to check
+        local unsure = {}
+        for _, s in ipairs(sessions) do table.insert(unsure, { started = s.started_at, ended = s.ended_at }) end
+        self:get("unsure")[b.md5] = unsure
+        self.state:flush()
+        local sent_ok, res, partial = self.api:createSessions(items)
+        if sent_ok then self:get("unsure")[b.md5] = nil end
+        local results = sent_ok and res or partial or {}
+        local done = 0
+        for i, r in ipairs(results) do
+            if r.status == "created" or r.status == "existing" then
+                sent[b.md5] = sessions[i].ended_at
+                self:get("positions")[b.md5] = items[i].percent_at_end
+                done = done + 1
+            else
+                break -- keep the order: the rest is retried next time
+            end
+        end
+        self.state:flush()
+        stats.sessions = stats.sessions + done
+        if done > 0 then stats.books = stats.books + 1 end
+        if not sent_ok then return nil, res end
+        if done > 0 and START_SHELVES[lb.status] and self.update_shelves ~= false then
+            table.insert(shelf_updates, { id = lb.id, status = "currently_reading",
+                started_reading_at = lb.started_reading_at == nil and iso(sessions[1].started_at) or nil })
+            lb.status = "currently_reading"
+        end
+    end
+    if b.complete and self.update_shelves ~= false and lb.status ~= "finished" and not shelved[b.md5] then
+        local last = sent[b.md5] or self.now
+        -- replace a currently_reading update queued above
+        for i = #shelf_updates, 1, -1 do
+            if shelf_updates[i].id == lb.id then table.remove(shelf_updates, i) end
+        end
+        table.insert(shelf_updates, { id = lb.id, status = "finished", finished_reading_at = iso(last),
+            started_reading_at = lb.started_reading_at == nil and iso(last) or nil, _md5 = b.md5 })
+    end
+    return true
+end
+
+--- @return true, or nil and an error
+function Sync:applyShelves(shelf_updates, stats)
+    local shelved = self:get("shelved")
+    if #shelf_updates > 0 then
+        local md5s = {}
+        for i, u in ipairs(shelf_updates) do md5s[i] = u._md5; u._md5 = nil end
+        local up_ok, res, partial = self.api:updateBooks(shelf_updates)
+        for i, r in ipairs(up_ok and res or partial or {}) do
+            if r.status == "updated" then
+                stats.shelved = stats.shelved + 1
+                if md5s[i] then shelved[md5s[i]] = "finished" end
+            end
+        end
+        if not up_ok then return nil, res end
+    end
+    return true
+end
+
+--- Readwise Books' position in a book, if it changed somewhere else since this device last
+-- knew it (state `positions`), so each new position is reported once.
+-- @param lb the library book, just fetched
+-- @param percent current position on this device (0-1)
+-- @return 0-1, or nil if there's nothing new
+function Sync:newerPosition(b, lb, percent)
+    local remote = lb.progress
+    if type(remote) ~= "number" then return nil end
+    local positions = self:get("positions")
+    local base = positions[b.md5]
+    positions[b.md5] = remote
+    self.state:flush()
+    -- not started, or finished: no place to go to
+    if remote <= 0.01 or remote >= 0.99 or not percent then return nil end
+    if base and math.abs(remote - base) < 0.005 then return nil end
+    -- never compared before: reading here that wasn't sent yet is probably newer
+    if not base and #self:pending(b) > 0 then return nil end
+    if math.abs(remote - percent) < 0.02 then return nil end
+    return remote
+end
+
+--- True if Readwise Books' position changed somewhere else (without marking it as known).
+function Sync:movedElsewhere(b, lb)
+    local base = self:get("positions")[b.md5]
+    return base ~= nil and type(lb.progress) == "number" and math.abs(lb.progress - base) >= 0.005
+end
+
+--- Send one linked book's sessions and shelf change.
+-- @return stats, or nil and an error
+function Sync:sendBook(b, lb)
+    local stats, shelf_updates = { sessions = 0, books = 0, shelved = 0 }, {}
+    local ok, err = self:syncLinked(b, lb, stats, shelf_updates, function() return true end)
+    if not ok then return nil, err end
+    ok, err = self:applyShelves(shelf_updates, stats)
+    if not ok then return nil, err end
+    self.state:flush()
+    return stats
+end
+
+--- You jumped from `percent` to another position (at Readwise's suggestion): reading before
+-- that ends at `percent`, so the jump doesn't count as progress.
+function Sync:addJump(md5, percent)
+    local jumps, sent = self:get("jumps"), self:get("sent")[md5] or 0
+    local keep = {}
+    for _, j in ipairs(jumps[md5] or {}) do
+        if j.time >= sent then table.insert(keep, j) end
+    end
+    table.insert(keep, { time = self.now, percent = percent })
+    jumps[md5] = keep
+    self.state:flush()
+end
+
 --- Sync everything.
 -- @param progress optional function(text) -> false to abort
 -- @return stats { sessions, books, shelved, matched, unmatched = {books}, missing = {titles} } or nil, error
@@ -169,7 +342,7 @@ function Sync:run(progress)
     stats.matched = self:autoMatch(books, library)
     self.state:flush()
 
-    local links, sent, shelved = self:get("links"), self:get("sent"), self:get("shelved")
+    local links = self:get("links")
     -- Readwise Reader EPUBs that aren't in Readwise Books yet are added to it
     for _, b in ipairs(books) do
         if b.from_reader and b.kind == "epub" and not links[b.md5] and #self:pending(b) > 0 then
@@ -197,67 +370,12 @@ function Sync:run(progress)
             links[b.md5] = nil
             table.insert(stats.missing, b.title)
         elseif lb.status ~= "deleted" then
-            local sessions = self:pending(b)
-            if #sessions > 0 then
-                if progress(string.format("Sending %d reading sessions\n%s", #sessions, b.title)) == false then
-                    self.state:flush()
-                    return nil, "aborted"
-                end
-                local items = {}
-                for _, s in ipairs(sessions) do
-                    table.insert(items, {
-                        book_id = lb.id, format = "ebook",
-                        started_at = iso(s.started_at), ended_at = iso(s.ended_at),
-                        paused_seconds = s.paused_seconds,
-                        percent_at_start = s.percent_at_start or 0,
-                        percent_at_end = s.percent_at_end or s.percent_at_start or 0,
-                        device = self.device,
-                    })
-                end
-                local sent_ok, res, partial = self.api:createSessions(items)
-                local results = sent_ok and res or partial or {}
-                local done = 0
-                for i, r in ipairs(results) do
-                    if r.status == "created" or r.status == "existing" then
-                        sent[b.md5] = sessions[i].ended_at
-                        done = done + 1
-                    else
-                        break -- keep the order: the rest is retried next time
-                    end
-                end
-                self.state:flush()
-                stats.sessions = stats.sessions + done
-                if done > 0 then stats.books = stats.books + 1 end
-                if not sent_ok then return nil, res end
-                if done > 0 and START_SHELVES[lb.status] and self.update_shelves ~= false then
-                    table.insert(shelf_updates, { id = lb.id, status = "currently_reading",
-                        started_reading_at = lb.started_reading_at == nil and iso(sessions[1].started_at) or nil })
-                    lb.status = "currently_reading"
-                end
-            end
-            if b.complete and self.update_shelves ~= false and lb.status ~= "finished" and not shelved[b.md5] then
-                local last = sent[b.md5] or self.now
-                -- replace a currently_reading update queued above
-                for i = #shelf_updates, 1, -1 do
-                    if shelf_updates[i].id == lb.id then table.remove(shelf_updates, i) end
-                end
-                table.insert(shelf_updates, { id = lb.id, status = "finished", finished_reading_at = iso(last),
-                    started_reading_at = lb.started_reading_at == nil and iso(last) or nil, _md5 = b.md5 })
-            end
+            local done, err = self:syncLinked(b, lb, stats, shelf_updates, progress)
+            if not done then return nil, err end
         end
     end
-    if #shelf_updates > 0 then
-        local md5s = {}
-        for i, u in ipairs(shelf_updates) do md5s[i] = u._md5; u._md5 = nil end
-        local up_ok, res, partial = self.api:updateBooks(shelf_updates)
-        for i, r in ipairs(up_ok and res or partial or {}) do
-            if r.status == "updated" then
-                stats.shelved = stats.shelved + 1
-                if md5s[i] then shelved[md5s[i]] = "finished" end
-            end
-        end
-        if not up_ok then return nil, res end
-    end
+    local up_ok, up_err = self:applyShelves(shelf_updates, stats)
+    if not up_ok then return nil, up_err end
     self.state:saveSetting("last_sync", self.now)
     self.state:flush()
     return stats

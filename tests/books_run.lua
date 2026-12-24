@@ -288,5 +288,64 @@ local shared = sync:books()
 check(#shared == 1 and shared[1].stats_id == 10, "stats: shared fingerprint resolved by title")
 db:close()
 
+-- 8. position from Readwise Books, sending one book, jumps, lost answers
+dbpath = tmp .. "/position.sqlite3"
+os.remove(dbpath)
+w = SQ3.open(dbpath)
+w:exec([[CREATE TABLE book (id integer PRIMARY KEY, title text, authors text, pages integer, md5 text, last_open integer);
+  CREATE TABLE page_stat_data (id_book integer, page integer, start_time integer, duration integer, total_pages integer);
+  INSERT INTO book VALUES (1, 'Dune', 'Frank Herbert', 100, 'pos', 1);]])
+addRows(1, { {29, 0, 60}, {30, 60, 60} })
+db = Stats.open(dbpath)
+local pst = store()
+local pbook = { md5 = "pos", file = "/b/dune.epub", title = "Dune", isbns = {}, percent = 0.3 }
+sync = Sync:new{ api = fake, state = pst, db = db, device = device, local_books = { pbook } }
+local pb = sync:books()[1]
+local plb = { id = 2, title = "Dune", status = "want_to_read", progress = 0.7 }
+check(sync:newerPosition(pb, plb, 0.3) == nil, "position: first check with unsent reading doesn't ask")
+fake.sessions, fake.updates = {}, {}
+local ps = sync:sendBook(pb, plb)
+check(ps and ps.sessions == 1 and ps.shelved == 1 and #fake.sessions == 1, "position: one book sent, with its shelf")
+check(fake.updates[1].status == "currently_reading" and fake.updates[1].started_reading_at == Sync.iso(T0), "position: start date set")
+check(pst.data.positions.pos == 0.3, "position: what we sent is known")
+plb.progress = 0.3
+check(not sync:movedElsewhere(pb, plb) and sync:newerPosition(pb, plb, 0.3) == nil, "position: our own reading isn't news")
+plb.progress = 0.8
+check(sync:movedElsewhere(pb, plb), "position: moved elsewhere noticed before sleep")
+check(sync:movedElsewhere(pb, plb), "position: noticing doesn't mark it as known")
+check(sync:newerPosition(pb, plb, 0.3) == 0.8, "position: read on elsewhere, asks")
+check(sync:newerPosition(pb, plb, 0.3) == nil, "position: asks once")
+plb.progress = 1
+check(sync:newerPosition(pb, plb, 0.3) == nil, "position: finished elsewhere, doesn't ask")
+plb.progress = nil
+check(sync:newerPosition(pb, plb, 0.3) == nil, "position: book without a position")
+-- the page open at sleep started the second the last session ended
+addRows(1, { {31, 120, 90} })
+pb.percent = 0.31
+local pp = sync:pending(pb)
+check(#pp == 1 and pp[1].started_at == T0 + 120 and pp[1].read_seconds == 90, "sleep: the page after the last session sent isn't lost")
+-- jump from 32% to 80%
+addRows(1, { {32, 210, 60}, {80, 280, 60}, {81, 340, 60} })
+pb.percent = 0.81
+sync.now = T0 + 275
+sync:addJump("pos", 0.32)
+pp = sync:pending(pb)
+check(#pp == 2 and pp[1].percent_at_end == 0.32 and pp[2].percent_at_start == 0.79 and pp[2].percent_at_end == 0.81,
+    "jump: not counted as reading progress")
+-- the answer to a send is lost, but Readwise recorded the first of the two
+local real = fake.createSessions
+fake.sessions = {}
+fake.createSessions = function(self, items) table.insert(self.sessions, items[1]) return false, "network_error" end
+check(sync:sendBook(pb, plb) == nil and #pst.data.unsure.pos == 2, "lost answer: remembered")
+fake.createSessions = real
+fake.listSessions = function() return false, "network_error" end
+check(sync:sendBook(pb, plb) == nil and #fake.sessions == 1, "lost answer: nothing sent until it can be checked")
+fake.listSessions = function(self) return true, self.sessions end
+ps = sync:sendBook(pb, plb)
+check(ps and ps.sessions == 1 and #fake.sessions == 2 and fake.sessions[1].started_at ~= fake.sessions[2].started_at,
+    "lost answer: recorded session isn't sent twice")
+check(pst.data.unsure.pos == nil and #sync:pending(pb) == 0, "lost answer: settled")
+w:close(); db:close()
+
 print(failed == 0 and "ALL PASSED" or (failed .. " FAILED"))
 os.exit(failed == 0 and 0 or 1)

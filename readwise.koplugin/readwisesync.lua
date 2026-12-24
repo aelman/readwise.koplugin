@@ -313,6 +313,49 @@ function Sync:trimLocation(location, keep)
     return removed
 end
 
+--- Reader's position, if it changed somewhere else since this device last knew it.
+-- `entry.progress_base` is the last Reader position this device sent, applied or asked
+-- about, so each new position is reported once.
+-- @param percent current position on this device (0-1)
+-- @param fetched Reader's position if just fetched; nil uses the one from the last sync
+-- @return Reader's position (0-1), or nil if there's nothing new
+function Sync:newerPosition(entry, percent, fetched)
+    local queued = self.lib:queuedProgress(entry.id)
+    local remote = fetched
+    if not remote then
+        -- with unsent progress, entry.reading_progress is this device's own position
+        if queued then return nil end
+        remote = entry.reading_progress
+    end
+    if not remote then return nil end
+    local base = entry.progress_base
+    entry.progress_base = remote
+    if not queued then entry.reading_progress = remote end
+    self.lib:flush()
+    if remote <= 0.01 or not percent then return nil end
+    if base and math.abs(remote - base) < 0.005 then return nil end
+    -- never compared before (older plugin version): unsent progress here is probably newer
+    if not base and queued then return nil end
+    -- apps round positions a little differently
+    if math.abs(remote - percent) < 0.02 then return nil end
+    return remote
+end
+
+--- Send only this document's queued position (before the device sleeps), unless Reader's
+-- position changed somewhere else: then it stays queued, and you're asked after waking.
+-- @param fetched Reader's position, just fetched
+-- @return true if it was sent
+function Sync:sendPosition(entry, fetched)
+    local queued = self.lib:queuedProgress(entry.id)
+    if not queued or not fetched then return false end
+    if entry.progress_base and math.abs(fetched - entry.progress_base) >= 0.005 then return false end
+    if not self.api:updateDocument(entry.id, { reading_progress = queued }, "quick") then return false end
+    entry.reading_progress = queued
+    entry.progress_base = queued
+    self.lib:dropQueuedProgress(entry.id)
+    return true
+end
+
 --- Send queued updates and highlights.
 -- @return sent_count, err (err is set when we stopped because of a network problem)
 function Sync:flushQueue()
@@ -330,7 +373,10 @@ function Sync:flushQueue()
                 local entry = self.lib:getDoc(item.id)
                 if entry then
                     if item.fields.location then entry.location = item.fields.location end
-                    if item.fields.reading_progress then entry.reading_progress = item.fields.reading_progress end
+                    if item.fields.reading_progress then
+                        entry.reading_progress = item.fields.reading_progress
+                        entry.progress_base = item.fields.reading_progress
+                    end
                 end
             elseif err == "http_error" and code and code >= 400 and code < 500 and code ~= 429 then
                 logger.warn("Readwise: dropping update for", item.id, "HTTP", code)

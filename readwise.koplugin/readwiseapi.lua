@@ -54,13 +54,16 @@ local function sleep(seconds)
 end
 
 --- Perform a request. `body` is a Lua table that is JSON-encoded.
-function API:request(method, path, body, large)
+-- @param mode nil, "large" (long timeouts), or "quick" (short timeouts, no waiting
+--   when rate limited: for requests made while you're reading)
+function API:request(method, path, body, mode)
     if not self.token or self.token == "" then
         return false, "no_token", nil
     end
     local url = path:match("^https?://") and path or (BASE .. path)
 
-    for attempt = 1, MAX_RETRIES do
+    local tries = mode == "quick" and 1 or MAX_RETRIES
+    for attempt = 1, tries do
         local sink = {}
         local headers = {
             ["Authorization"] = "Token " .. self.token,
@@ -75,9 +78,11 @@ function API:request(method, path, body, large)
             source = ltn12.source.string(encoded)
         end
 
-        if large then
+        if mode == "large" then
             -- list pages with HTML content can be several MB
             socketutil:set_timeout(socketutil.FILE_BLOCK_TIMEOUT, socketutil.FILE_TOTAL_TIMEOUT)
+        elseif mode == "quick" then
+            socketutil:set_timeout(5, 10)
         else
             socketutil:set_timeout(socketutil.LARGE_BLOCK_TIMEOUT, socketutil.LARGE_TOTAL_TIMEOUT)
         end
@@ -96,7 +101,7 @@ function API:request(method, path, body, large)
             return false, "network_error", nil
         end
 
-        if code == 429 and attempt < MAX_RETRIES then
+        if code == 429 and attempt < tries then
             local wait = tonumber(resp_headers["retry-after"] or resp_headers["Retry-After"]) or 30
             wait = math.min(math.max(wait, 1), 90)
             logger.info("Readwise API: rate limited, waiting", wait, "s")
@@ -138,7 +143,7 @@ function API:listDocuments(params, on_page)
         local p = {}
         for k, v in pairs(params or {}) do p[k] = v end
         p.pageCursor = cursor
-        local ok, result = self:request("GET", "/api/v3/list/" .. buildQuery(p), nil, true)
+        local ok, result = self:request("GET", "/api/v3/list/" .. buildQuery(p), nil, "large")
         if not ok then return false, result end
         page_no = page_no + 1
         local results = result.results or {}
@@ -167,9 +172,18 @@ function API:getDocument(id)
     return true, list[1]
 end
 
+--- Reader's current position (0-1) in a document, or nil if it can't be fetched quickly.
+function API:getProgress(id)
+    local ok, result = self:request("GET", "/api/v3/list/" .. buildQuery({ id = id }), nil, "quick")
+    local doc = ok and type(result.results) == "table" and result.results[1]
+    if doc and type(doc.reading_progress) == "number" then return doc.reading_progress end
+    return nil
+end
+
 --- PATCH /api/v3/update/<id>/  (location, reading_progress, seen, ...)
-function API:updateDocument(id, fields)
-    return self:request("PATCH", "/api/v3/update/" .. urlencode(id) .. "/", fields)
+-- @param mode see API:request
+function API:updateDocument(id, fields, mode)
+    return self:request("PATCH", "/api/v3/update/" .. urlencode(id) .. "/", fields, mode)
 end
 
 --- Create a highlight attached to a Reader document.
