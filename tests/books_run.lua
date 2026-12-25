@@ -602,6 +602,142 @@ do
     ust.data.file_positions.new, ust.data.reader_docs.new = nil, "gone"
     run(ust, one)
     check(srv.docs[1].reading_progress == 0.2 and ust.data.reader_docs.new == "d1", "file position: file deleted and added again")
+    -- 11. uploading in the background: the parts in bookssync
+    reset() srv.put_fails = true
+    ust = newState()
+    for _ = 1, 4 do run(ust, one) end
+    srv.put_fails = nil
+    us = run(ust, one)
+    check(#us.uploaded == 1 and ust.data.uploads.new.state == "done", "background: broken-off transfers don't use up the tries")
+    reset()
+    ust = newState()
+    ust:saveSetting("uploads", { new = { state = "started", id = 7, tries = 1 } })
+    srv.ups[7] = { id = 7, upload_status = "pending" }
+    local function busyRun(md5)
+        return Sync:new{ api = api, state = ust, db = db, local_books = { newbook }, device = device, now = T0 + 86400,
+            upload = true, busy = md5, sleep = function() end, check_epub = function() return "ok" end }:run()
+    end
+    us = busyRun("new")
+    check(#srv.creates == 0 and ust.data.uploads.new.state == "started" and #us.unmatched == 0, "background: Sync now leaves a running upload alone")
+    ust.data.uploads.new.wait_until = T0 + 86400 + 60
+    busyRun()
+    check(#srv.creates == 0 and ust.data.uploads.new.state == "started", "background: and one that may still be running")
+    ust.data.uploads.new.wait_until = T0
+    busyRun()
+    check(#srv.creates == 1 and ust.data.uploads.new.state == "done", "background: but not forever")
+
+    -- 12. the same in main.lua, with a real background process (what it does is written to a file)
+    local sdir = tmp .. "/settings"
+    local lfs = require("libs/libkoreader-lfs")
+    lfs.mkdir(sdir)
+    os.remove(sdir .. "/readwisebooks.lua") os.remove(sdir .. "/readwisebooks_upload.lua")
+    local FFIUtil = require("ffi/util")
+    local epub = make("Up auto.epub", { ["META-INF/container.xml"] = "<c/>", ["a.html"] = "x" })
+    make("Up drm2.epub", { ["META-INF/container.xml"] = "<c/>", ["META-INF/encryption.xml"] = adept })
+    local sdb = SQ3.open(sdir .. "/statistics.sqlite3")
+    sdb:exec([[DROP TABLE IF EXISTS book; DROP TABLE IF EXISTS page_stat_data;
+      CREATE TABLE book (id integer PRIMARY KEY, title text, authors text, pages integer, md5 text, last_open integer);
+      CREATE TABLE page_stat_data (id_book integer, page integer, start_time integer, duration integer, total_pages integer);]])
+    local t = os.time() - 600
+    sdb:exec(string.format("INSERT INTO book VALUES (1, 'Up auto', 'Au Thor', 100, 'auto', %d), (2, 'Up drm2', 'Au Thor', 100, 'drm2', %d)", t, t))
+    sdb:exec(string.format("INSERT INTO page_stat_data VALUES (1, 5, %d, 20, 100), (2, 5, %d, 90, 100)", t, t))
+
+    local shown, notes, tasks, online = {}, {}, {}, true
+    local function widget(kind) return { new = function(_, o) o.kind = kind return o end } end
+    package.loaded["datastorage"] = { getSettingsDir = function() return sdir end, getDataDir = function() return tmp end }
+    package.loaded["device"] = { home_dir = tmp }
+    package.loaded["dispatcher"] = { registerAction = function() end }
+    package.loaded["ui/network/manager"] = { isConnected = function() return online end, isOnline = function() return online end }
+    package.loaded["ui/uimanager"] = { show = function(_, x) table.insert(shown, x) end,
+        scheduleIn = function(_, sec, f) table.insert(tasks, { sec, f }) end,
+        unschedule = function(_, f) for i = #tasks, 1, -1 do if tasks[i][2] == f then table.remove(tasks, i) end end end }
+    package.loaded["ui/widget/notification"] = { notify = function(_, x) table.insert(notes, x) end }
+    package.loaded["ui/widget/confirmbox"] = widget("confirm")
+    package.loaded["ui/widget/infomessage"] = widget("info")
+    for _, m in ipairs{ "ui/widget/buttondialog", "ui/widget/inputdialog", "ui/widget/menu", "ui/trapper", "ui/event" } do package.loaded[m] = widget(m) end
+    package.loaded["ui/widget/container/widgetcontainer"] = { extend = function(_, o) o.__index = o return o end }
+    package.loaded["gettext"] = setmetatable({ ngettext = function(a, b, n) return n == 1 and a or b end,
+        pgettext = function(_, x) return x end, npgettext = function(_, a, b, n) return n == 1 and a or b end },
+        { __call = function(_, x) return x end })
+    local docs = {}
+    package.loaded["docsettings"] = { open = function(_, f) return docs[f] end }
+    local function doc(md5, title) return { readSetting = function(_, k)
+        return ({ partial_md5_checksum = md5, doc_props = { title = title, authors = "Au Thor" }, percent_finished = 0.05 })[k] end } end
+    docs[epub], docs[tmp .. "/Up drm2.epub"] = doc("auto", "Up auto"), doc("drm2", "Up drm2")
+    local calls = tmp .. "/calls.txt"
+    os.remove(calls)
+    local function called(what) local f = io.open(calls, "a") f:write(what, "\n") f:close() end
+    local function count(what) local f, n = io.open(calls), 0 if f then for l in f:lines() do if l == what then n = n + 1 end end f:close() end return n end
+    local fake = {}
+    fake.__index = fake
+    function fake.listBooks() return true, {} end
+    function fake.updateBooks(_, items) return true, items end
+    function fake.createUpload() called("create") return true, { upload = { id = 9 }, upload_url = "x" } end
+    function fake.putFile() called("put") require("ffi/util").sleep(1) if fake.broken then return false, "network_error" end return true end
+    function fake.completeUpload() return true end
+    function fake.getUploads() return true, { [9] = { id = 9, upload_status = "ready", book = { id = 900, title = "Up auto", status = "currently_reading" } } } end
+    package.loaded["booksapi"] = { new = function() return setmetatable({}, fake) end }
+    package.loaded["socket"] = { sleep = function() end }
+
+    local LuaSettings = require("luasettings")
+    local Main = dofile(plugin .. "/main.lua")
+    local store2 = LuaSettings:open(sdir .. "/readwisebooks.lua")
+    Main.store = store2
+    store2:saveSetting("token", "x")
+    local flushed = 0
+    local function open(file) return setmetatable({ ui = { document = { file = file }, doc_settings = docs[file],
+        rolling = { getLastPercent = function() return 0.05 end },
+        statistics = { insertDB = function() flushed = flushed + 1 end } } }, { __index = Main }) end
+    local me = open(epub)
+    check(me:autoUpload(epub) == false and #shown == 0, "background: nothing before the first Sync now")
+    store2:saveSetting("since", 0)
+    check(me:autoUpload(epub) == true and #shown == 0 and flushed == 1, "background: waits until the book was read for a minute")
+    sdb:exec(string.format("INSERT INTO page_stat_data VALUES (1, 6, %d, 70, 100)", t + 20))
+    online = false
+    check(me:autoUpload(epub) == true and #shown == 0, "background: waits for Wi-Fi")
+    online = true
+    check(open(tmp .. "/Up drm2.epub"):autoUpload(tmp .. "/Up drm2.epub") == false and #shown == 0, "background: copy-protected, no question")
+    -- agreed to Sync now only, in an earlier version
+    store2:saveSetting("upload_epubs", true)
+    me:autoUpload(epub)
+    check(#shown == 1 and shown[1].text:find("Until now", 1, true) and shown[1].dismissable == false and not Main.upload_job, "background: asks again after an earlier yes")
+    shown[1].cancel_callback()
+    check(store2:readSetting("upload_epubs") == true and store2:readSetting("upload_auto") == false and not Main.upload_job
+        and me:autoUpload(epub) == false, "background: No keeps Sync now's uploads")
+    store2:delSetting("upload_epubs") store2:delSetting("upload_auto")
+    me:autoUpload(epub)
+    check(#shown == 2 and count("create") == 0, "background: asks before the first upload")
+    shown[2].ok_callback()
+    check(store2:readSetting("upload_epubs") == true and store2:readSetting("upload_auto") == true and Main.upload_job, "background: Yes starts it")
+    check(Main.collectUpload() == true and not (store2:readSetting("uploads").auto), "background: reading goes on while it runs")
+    me:autoUpload(epub)
+    local function wait() for _ = 1, 100 do if not Main.collectUpload() then return true end FFIUtil.usleep(100000) end end
+    check(wait() and count("create") == 1 and store2:readSetting("uploads").auto.state == "done" and store2:readSetting("links").auto.book_id == 900
+        and notes[1] == "Uploaded to Readwise: Up auto", "background: result taken over, and shown")
+    check(lfs.attributes(sdir .. "/readwisebooks_upload.lua") == nil and me:autoUpload(epub) == false and count("create") == 1, "background: only once")
+    -- broken off: tried again, but not at once
+    store2:saveSetting("uploads", {}) store2:saveSetting("links", {})
+    fake.broken = true
+    Main = dofile(plugin .. "/main.lua")
+    Main.store = store2
+    me = open(epub)
+    me:autoUpload(epub)
+    check(wait() and store2:readSetting("uploads").auto.state == "started", "background: broken-off upload remembered")
+    check(me:autoUpload(epub) == true and not Main.upload_job and count("create") == 2, "background: not tried again at once")
+    -- KOReader closed during an upload: its file is taken over next time
+    local left = LuaSettings:open(sdir .. "/readwisebooks_upload.lua")
+    left:saveSetting("uploads", { auto = { state = "started", id = 9, tries = 1 } })
+    left:flush()
+    Main.collectUpload()
+    check((store2:readSetting("uploads").auto.wait_until or 0) > os.time(), "background: left over from an earlier run, given time")
+    -- timers
+    tasks = {}
+    me:checkUploadLater(20)
+    me:checkUploadLater(20)
+    check(#tasks == 1, "background: one timer")
+    me:cancelUploadCheck()
+    check(#tasks == 0, "background: timer stopped")
+    sdb:close()
     w:close(); db:close()
 end
 

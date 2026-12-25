@@ -15,6 +15,7 @@ local DataStorage = require("datastorage")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
 local Event = require("ui/event")
+local FFIUtil = require("ffi/util")
 local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
 local LuaSettings = require("luasettings")
@@ -28,7 +29,7 @@ local logger = require("logger")
 local socket = require("socket")
 local util = require("util")
 local _ = require("gettext")
-local T = require("ffi/util").template
+local T = FFIUtil.template
 
 local API = require("booksapi")
 local Epub = require("booksepub")
@@ -202,11 +203,13 @@ end
 --- @param manual true for Sync now: uploads EPUBs too, if that's turned on, and checks that
 --   positions set earlier are still there
 function ReadwiseBooks:newSync(manual)
+    ReadwiseBooks.collectUpload()
     local db = Stats.open(DataStorage:getSettingsDir() .. "/statistics.sqlite3")
     return Sync:new{
         api = API:new(self:token()), state = state(), db = db,
         local_books = self:localBooks(), device = deviceInfo(),
         upload = manual and state():readSetting("upload_epubs") == true, recheck = manual,
+        busy = ReadwiseBooks.upload_job and ReadwiseBooks.upload_job.md5,
         check_epub = Epub.check, sleep = socket.sleep,
         update_shelves = state():readSetting("update_shelves") ~= false,
     }, db
@@ -298,22 +301,38 @@ function ReadwiseBooks:askUpload(on_done)
     local books = db and sync:uploadCandidates() or {}
     if db then db:close() end
     if #books == 0 then return false end
+    self:showUploadQuestion(books, on_done)
+    return true
+end
+
+function ReadwiseBooks:showUploadQuestion(books, on_done)
     local titles = {}
     for i, b in ipairs(books) do if i <= 5 then table.insert(titles, b.title) end end
+    titles = table.concat(titles, "\n") .. (#books > 5 and "\n…" or "")
+    local text, cancel_text
+    -- uploading at Sync now may have been agreed to before
+    local agreed = state():readSetting("upload_epubs") == true
+    if agreed then
+        text = T(_("Upload EPUBs automatically while you read them?\n\n%1\n\nUntil now, this happened only with Sync now. The whole file is sent to your Readwise account, in the background and when Wi-Fi is on, for each EPUB you're reading that isn't copy-protected. You can change this in Readwise Books › Settings."), titles)
+        cancel_text = _("Only with Sync now")
+    else
+        text = T(_("Upload the EPUBs you're reading to your Readwise account?\n\n%1\n\nThe whole file is sent, and the book then appears in Readwise Reader and Readwise Books. From now on, this happens automatically for each EPUB you're reading that isn't copy-protected, when Wi-Fi is on. You can change this in Readwise Books › Settings."), titles)
+        cancel_text = _("Don't upload")
+    end
     local function answer(value)
-        state():saveSetting("upload_epubs", value)
+        if not agreed then state():saveSetting("upload_epubs", value) end
+        state():saveSetting("upload_auto", value)
         state():flush()
         on_done()
     end
     UIManager:show(ConfirmBox:new{
-        text = T(_("Upload the EPUBs you're reading to your Readwise account?\n\n%1\n\nThe whole file is sent, and the book then appears in Readwise Reader and Readwise Books. From now on, Sync now does this for each EPUB you're reading that isn't copy-protected. You can change this in Readwise Books › Settings."),
-            table.concat(titles, "\n") .. (#books > 5 and "\n…" or "")),
+        text = text,
         ok_text = _("Upload"),
-        cancel_text = _("Don't upload"),
+        cancel_text = cancel_text,
+        dismissable = false, -- it can appear while you're turning pages
         ok_callback = function() answer(true) end,
         cancel_callback = function() answer(false) end,
     })
-    return true
 end
 
 function ReadwiseBooks:syncNow()
@@ -350,6 +369,10 @@ end
 --- Quiet sync after closing a book, when Wi-Fi is already on.
 function ReadwiseBooks:onCloseDocument()
     self:cancelWakeCheck()
+    self:cancelUploadCheck()
+    local closed = self:openFile()
+    -- (after the quiet sync below)
+    if closed then UIManager:scheduleIn(5, function() self:autoUpload(closed) end) end
     if not state():readSetting("sync_on_close", true) or state():readSetting("since") == nil then return end
     if not self:token() then return end
     local file = self.ui and self.ui.document and self.ui.document.file
@@ -369,9 +392,129 @@ function ReadwiseBooks:onCloseDocument()
     end)
 end
 
--- Position from Readwise Books, sleep and wake ---------------------------------
-
 local function isOnline() return NetworkMgr:isConnected() and NetworkMgr:isOnline() end
+
+-- Uploading the EPUB you're reading, in the background --------------------------
+--
+-- The upload runs in a process of its own, so reading goes on meanwhile. That process keeps
+-- what it finds out in its own small file, which is taken over into our state when it ends (or
+-- the next time KOReader runs, if it was closed first).
+
+local UPLOAD_FIRST_CHECK, UPLOAD_NEXT_CHECK = 20, 120 -- seconds after opening or waking, and between checks
+local UPLOAD_RETRY = 3600 -- seconds before a book is tried again by itself
+local upload_tried = {}   -- [md5] = time
+
+local function uploadStatePath() return DataStorage:getSettingsDir() .. "/readwisebooks_upload.lua" end
+
+--- Take over the result of a background upload that has ended.
+-- @return true if one is still running
+function ReadwiseBooks.collectUpload()
+    local job = ReadwiseBooks.upload_job
+    if job and not FFIUtil.isSubProcessDone(job.pid) then return true end
+    ReadwiseBooks.upload_job = nil
+    local path = uploadStatePath()
+    if lfs.attributes(path, "mode") == "file" then
+        Sync:new{ state = state() }:absorbUpload(LuaSettings:open(path), not job)
+        os.remove(path)
+        os.remove(path .. ".old")
+    end
+    if job then
+        local up = state():readSetting("uploads")[job.md5]
+        logger.info("Readwise Books: background upload ended:", up and up.state or "not uploaded")
+        if up and up.state == "done" then
+            Notification:notify(T(_("Uploaded to Readwise: %1"), job.title))
+        end
+    end
+    return false
+end
+
+local function watchUpload()
+    if ReadwiseBooks.collectUpload() then UIManager:scheduleIn(5, watchUpload) end
+end
+
+function ReadwiseBooks:startUpload(book)
+    upload_tried[book.md5] = os.time()
+    local path, token = uploadStatePath(), self:token()
+    local seed = Sync:new{ state = state() }:uploadState(book.md5)
+    local update_shelves = state():readSetting("update_shelves") ~= false
+    local pid, err = FFIUtil.runInSubProcess(function()
+        local own = LuaSettings:open(path)
+        for k, v in pairs(seed) do own:saveSetting(k, v) end
+        local db = Stats.open(DataStorage:getSettingsDir() .. "/statistics.sqlite3")
+        local stats, run_err = Sync:new{
+            api = API:new(token), state = own, db = db, local_books = { book },
+            upload = true, check_epub = Epub.check, sleep = socket.sleep, update_shelves = update_shelves,
+        }:runUploads()
+        if db then db:close() end
+        if not stats then logger.warn("Readwise Books: background upload failed", run_err) end
+    end)
+    if not pid then
+        logger.warn("Readwise Books: couldn't start the background upload", err)
+        return
+    end
+    ReadwiseBooks.upload_job = { pid = pid, md5 = book.md5, title = book.title or book.file:match("[^/]+$") }
+    UIManager:scheduleIn(5, watchUpload)
+end
+
+--- Upload a book in the background if it's an EPUB you're reading that isn't in Readwise yet.
+-- The first time, it asks.
+-- @return true if it's worth looking again in a while
+function ReadwiseBooks:autoUpload(file)
+    local s = state()
+    if s:readSetting("upload_epubs") == false or s:readSetting("upload_auto") == false
+            or s:readSetting("since") == nil or not self:token()
+            or util.getFileNameSuffix(file):lower() ~= "epub" then
+        return false
+    end
+    if ReadwiseBooks.collectUpload() or self.syncing or self.asking or not isOnline() then return true end
+    local book = self:localBook(file, readerFolder() .. "/")
+    if not book or book.from_reader then return false end
+    local up = (s:readSetting("uploads") or {})[book.md5]
+    if up and (up.state == "done" or up.state == "have") then return false end
+    if os.time() - (upload_tried[book.md5] or 0) < UPLOAD_RETRY then return true end
+    if file == self:openFile() then self:flushStats() end
+    local db = Stats.open(DataStorage:getSettingsDir() .. "/statistics.sqlite3")
+    if not db then return false end
+    local todo = Sync:new{ state = s, db = db, local_books = { book } }:uploadCandidates()[1]
+    db:close()
+    if todo then
+        if (book.size or 0) > Sync.MAX_UPLOAD or Epub.check(file) ~= "ok" then return false end
+        book.title = todo.title
+        if s:readSetting("upload_auto") ~= true then
+            self.asking = true
+            self:showUploadQuestion({ book }, function()
+                self.asking = nil
+                self:autoUpload(file)
+            end)
+            return false
+        end
+    elseif not (up and (up.state == "started" or up.state == "processing")) then
+        return true -- not read for a minute yet
+    elseif s:readSetting("upload_auto") ~= true then
+        return false
+    end
+    self:startUpload(book)
+    return true
+end
+
+function ReadwiseBooks:cancelUploadCheck()
+    if self.upload_check then
+        UIManager:unschedule(self.upload_check)
+        self.upload_check = nil
+    end
+end
+
+function ReadwiseBooks:checkUploadLater(seconds)
+    self:cancelUploadCheck()
+    self.upload_check = function()
+        self.upload_check = nil
+        local file = self:openFile()
+        if file and self:autoUpload(file) then self:checkUploadLater(UPLOAD_NEXT_CHECK) end
+    end
+    UIManager:scheduleIn(seconds, self.upload_check)
+end
+
+-- Position from Readwise Books, sleep and wake ---------------------------------
 
 --- Whether reading may be sent without you asking for a sync.
 local function autoSend()
@@ -488,15 +631,18 @@ end
 function ReadwiseBooks:onReaderReady()
     -- let the page show first; the check can take a moment
     if self:openLink() then UIManager:scheduleIn(1, function() self:checkBook("open") end) end
+    self:checkUploadLater(UPLOAD_FIRST_CHECK)
 end
 
 function ReadwiseBooks:onSuspend()
     self:cancelWakeCheck()
+    self:cancelUploadCheck()
     -- the device may sleep any moment, so this can't be left for later
     if self:openLink() then self:checkBook("sleep") end
 end
 
 function ReadwiseBooks:onResume()
+    if self:openFile() then self:checkUploadLater(UPLOAD_FIRST_CHECK) end
     if self:openLink() then self:checkWhenOnline(1) end
 end
 
@@ -650,10 +796,19 @@ function ReadwiseBooks:addToMainMenu(menu_items)
                         end,
                     },
                     {
-                        text = _("Upload EPUBs I'm reading to Readwise (Sync now only)"),
+                        text = _("Upload EPUBs I'm reading to Readwise"),
                         checked_func = function() return state():readSetting("upload_epubs") == true end,
                         callback = function()
                             state():saveSetting("upload_epubs", state():readSetting("upload_epubs") ~= true)
+                            state():flush()
+                        end,
+                    },
+                    {
+                        text = _("Upload them automatically while I read (when Wi-Fi is on)"),
+                        enabled_func = function() return state():readSetting("upload_epubs") == true end,
+                        checked_func = function() return state():readSetting("upload_auto") == true end,
+                        callback = function()
+                            state():saveSetting("upload_auto", state():readSetting("upload_auto") ~= true)
                             state():flush()
                         end,
                     },

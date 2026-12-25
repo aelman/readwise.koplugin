@@ -10,8 +10,10 @@ State (a LuaSettings-like store with readSetting/saveSetting/flush):
   unsure = { [md5] = { {started, ended}, ... } } sent without getting an answer
   jumps  = { [md5] = { {time, percent}, ... } } jumps to a position from Readwise
   shelved = { [md5] = "finished" } once marked finished, so it's done only once
-  uploads = { [md5] = { state, id, title, file, tries } } EPUBs sent to Readwise; state is
-            "started", "processing", "done", "failed", or "have" (Readwise had a file already)
+  uploads = { [md5] = { state, id, title, file, tries, lost, wait_until } } EPUBs sent to
+            Readwise; state is "started", "processing", "done", "failed", or "have" (Readwise
+            had a file already); lost = transfers that broke off; wait_until = leave it alone
+            until then
   reader_docs = { [md5] = id } the book's file in Readwise Reader
   file_positions = { [md5] = position } last one dealt with for that file (see syncFilePosition)
 
@@ -31,6 +33,7 @@ Sync.iso = iso
 --- @param opts { api, state, db (statistics db or nil), local_books = list of
 --   { md5, file, title, authors, isbns, complete }, device = { type, vendor, model }, now,
 --   upload = true to upload EPUBs, check_epub = function(file) -> "ok"|"locked"|"unreadable",
+--   busy = md5 of a book being uploaded in the background (its upload is left alone),
 --   sleep = function(seconds), recheck = true to look at file positions already dealt with }
 function Sync:new(opts)
     local o = setmetatable({}, self)
@@ -432,6 +435,7 @@ end
 Sync.UPLOAD_DAYS = 30                    -- "reading": opened in the last 30 days
 Sync.MAX_UPLOAD = 100 * 1024 * 1024
 local UPLOAD_TRIES = 2
+local LOST_TRIES = 5 -- transfers that broke off (Wi-Fi gone, device asleep) don't count as tries
 local UPLOAD_WAITS = { 3, 4, 5, 8, 10, 15, 15 } -- seconds between looks at the processing
 local HAS_FILE = { upload = true, purchase = true, bookwise = true }
 local SHELVES = { interested = true, want_to_read = true, currently_reading = true, paused = true,
@@ -445,7 +449,7 @@ function Sync:uploadCandidates(books)
     for _, b in ipairs(books or self:books()) do
         local up, link = uploads[b.md5], links[b.md5]
         local todo = not up or (up.state == "failed" and (up.tries or 0) < UPLOAD_TRIES)
-        if todo and b.kind == "epub" and not b.from_reader and not b.complete and not b.on_hold
+        if todo and b.md5 ~= self.busy and b.kind == "epub" and not b.from_reader and not b.complete and not b.on_hold
                 and not (link and link.skip)
                 and (b.last_open or 0) > self.now - Sync.UPLOAD_DAYS * 86400
                 and #Stats.group(Stats.rows(self.db, b.stats_id, 0)) > 0 then
@@ -483,7 +487,7 @@ function Sync:uploadBook(b, by_id, on_percent)
     local ok, res = self.api:createUpload(name .. ".epub", b.size)
     if not ok then return nil, res end
     local up = { state = "started", id = res.upload.id, title = b.title, file = b.file,
-        tries = ((uploads[b.md5] or {}).tries or 0) + 1 }
+        tries = ((uploads[b.md5] or {}).tries or 0) + 1, lost = (uploads[b.md5] or {}).lost }
     -- the shelf it's on now, or Currently reading for a new one
     up.shelf = lb and SHELVES[lb.status] and lb.status
         or self.update_shelves ~= false and "currently_reading" or "want_to_read"
@@ -539,7 +543,7 @@ function Sync:checkUploads(books, by_id, stats)
     local uploads, ids, open = self:get("uploads"), {}, {}
     for _, b in ipairs(books) do
         local up = uploads[b.md5]
-        if up and (up.state == "started" or up.state == "processing") then
+        if up and b.md5 ~= self.busy and (up.wait_until or 0) <= self.now and (up.state == "started" or up.state == "processing") then
             table.insert(ids, up.id)
             table.insert(open, b)
         end
@@ -570,6 +574,9 @@ function Sync:checkUploads(books, by_id, stats)
             elseif not err or err == "refused" then
                 -- failed, or the file never arrived
                 up.state = "failed"
+                if status == "pending" and (up.lost or 0) < LOST_TRIES then
+                    up.lost, up.tries = (up.lost or 0) + 1, up.tries - 1
+                end
                 if up.tries >= UPLOAD_TRIES then table.insert(stats.upload_failed, b.title) end
             else
                 return nil, err -- couldn't ask: look again next time
@@ -630,6 +637,53 @@ function Sync:uploadEpubs(books, by_id, stats, progress)
     return true
 end
 
+local function newStats()
+    return { sessions = 0, books = 0, shelved = 0, unmatched = {}, missing = {}, added = {}, add_failed = {},
+        uploaded = {}, upload_failed = {}, processing = {}, locked = {}, unreadable = {}, too_large = {},
+        placed = {} }
+end
+
+--- Only upload (or finish uploading) the EPUBs in local_books, sending no reading. Made for a
+-- background process, with a state of its own (see absorbUpload).
+-- @return stats as from run, or nil and an error
+function Sync:runUploads()
+    local books = self:books()
+    local ok, library = self.api:listBooks()
+    if not ok then return nil, library end
+    local by_id = {}
+    for _, lb in ipairs(library) do by_id[lb.id] = lb end
+    local stats = newStats()
+    self:autoMatch(books, library) -- a book that has a file there isn't uploaded again
+    self:uploadEpubs(books, by_id, stats, function() return true end)
+    self.state:flush()
+    return stats
+end
+
+--- What a background upload of one book needs to know, for a state of its own.
+function Sync:uploadState(md5)
+    local out = {}
+    for _, key in ipairs{ "links", "uploads" } do
+        out[key] = { [md5] = self:get(key)[md5] }
+    end
+    return out
+end
+
+--- Take over what a background upload found out.
+-- @param from its state
+-- @param cut_off true if it isn't known to have ended (KOReader was closed meanwhile)
+function Sync:absorbUpload(from, cut_off)
+    for md5, up in pairs(from:readSetting("uploads") or {}) do
+        if cut_off and up.state == "started" then up.wait_until = self.now + 600 end
+        if up.state == "done" then self:get("file_positions")[md5] = nil end
+        self:get("uploads")[md5] = up
+    end
+    local links = self:get("links")
+    for md5, link in pairs(from:readSetting("links") or {}) do
+        if not links[md5] then links[md5] = link end -- (you may have chosen one meanwhile)
+    end
+    self.state:flush()
+end
+
 --- Sync everything.
 -- @param progress optional function(text, how) -> false to abort; `how` is nil for a new
 --   message, "update" to change the one on screen, "busy" to do that in the middle of a
@@ -644,9 +698,7 @@ function Sync:run(progress)
     local by_id = {}
     for _, lb in ipairs(library) do by_id[lb.id] = lb end
 
-    local stats = { sessions = 0, books = 0, shelved = 0, unmatched = {}, missing = {}, added = {}, add_failed = {},
-        uploaded = {}, upload_failed = {}, processing = {}, locked = {}, unreadable = {}, too_large = {},
-        placed = {} }
+    local stats = newStats()
     stats.matched = self:autoMatch(books, library)
     self.state:flush()
 
@@ -678,7 +730,7 @@ function Sync:run(progress)
         local lb = link and link.book_id and by_id[link.book_id]
         if not link then
             -- Readwise Reader PDFs are synced only when they're in Readwise Books already
-            local coming = uploads[b.md5] and uploads[b.md5].state == "processing"
+            local coming = b.md5 == self.busy or uploads[b.md5] and uploads[b.md5].state == "processing"
             if not b.from_reader and not coming and #self:pending(b) > 0 then table.insert(stats.unmatched, b) end
         elseif link.skip then -- luacheck: ignore 542
             -- not synced
