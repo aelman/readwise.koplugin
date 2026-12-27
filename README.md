@@ -10,7 +10,7 @@ A KOReader plugin that puts your [Readwise Reader](https://readwise.io/read) lib
 
 Anything you do offline is queued and sent the next time you're online.
 
-This repository also has a second, separate plugin, **Readwise Books** (`readwisebooks.koplugin`). It sends the reading sessions KOReader records for your *books* to [Readwise Books](#readwise-books-plugin). Install either one or both.
+This repository also has a second, separate plugin, **Readwise Books** (`readwisebooks.koplugin`). It sends the reading sessions KOReader records for your *books* to [Readwise Books](#readwise-books-plugin). Install either one or both: with both, they share one **Readwise** menu and one **Sync now**.
 
 > This is an unofficial, community plugin. It isn't made by or affiliated with Readwise. It uses Readwise's public API with your own access token.
 
@@ -23,7 +23,7 @@ This repository also has a second, separate plugin, **Readwise Books** (`readwis
 
 ### Updating
 
-From version 1.8.0 on, go to **Tools › Readwise Reader › Check for updates** with Wi-Fi on. It shows what's new, and after you confirm, it updates Readwise Reader and Readwise Books (whichever of the two you have) and offers to restart KOReader. Your settings, token and documents aren't touched.
+From version 1.8.0 on, go to **Tools › Readwise › Check for updates** (**Readwise Reader** if you don't have Readwise Books) with Wi-Fi on. It shows what's new, and after you confirm, it updates Readwise Reader and Readwise Books (whichever of the two you have) and offers to restart KOReader. Your settings, token and documents aren't touched.
 
 It only checks when you tap it. The download comes from this repository's latest release and is checked against GitHub's checksum. Both plugins are replaced together: if anything fails, the versions you had are put back. If you only have Readwise Books, or to update from an older version, copy the plugins over USB as above.
 
@@ -32,24 +32,27 @@ It only checks when you tap it. The download comes from this repository's latest
 1. Get your access token at <https://readwise.io/access_token>.
 2. Give it to the plugin, either way:
    - **Over USB (easiest):** make a plain text file named `readwise_token.txt` that contains only the token, and copy it to the top level of the Kindle drive (next to the `koreader` folder) or into the `koreader` folder. Eject the Kindle and start KOReader. The plugin saves the token, deletes the file, and shows "Readwise access token imported". If the file doesn't contain a valid token, you'll see a warning and the file is left in place so you can fix it.
-   - **On the Kindle:** open the top menu › **Tools** (🛠) › **Readwise Reader** › **Settings** › **Access token**, type the token, and tap **Save**. It checks the connection right away.
-3. Optional: under **Locations to download**, choose which queues to keep on the device. The default is Inbox, Later and Shortlist.
+   - **On the Kindle:** open the top menu › **Tools** (🛠) › **Readwise** › **Settings** › **Access token**, type the token, and tap **Save**. It checks the connection right away.
+3. Optional: under **Settings › Articles › Locations to download**, choose which queues to keep on the device. The default is Inbox, Later and Shortlist.
 
 ## Use
 
-All of these are under Tools › **Readwise Reader**:
+All of these are under Tools › **Readwise** when you have both plugins. With only this one, the menu is called **Readwise Reader**, and has no items for books.
 
 | Item | What it does |
 |---|---|
-| **Sync now** | Sends queued changes, then downloads the newest documents (100 per location by default) from the chosen locations. Documents you archived elsewhere are removed from the Kindle. |
+| **Sync now** | Syncs books, then articles, and shows one summary. If one of them fails, the other still goes on. |
+| **Sync articles only** | Sends queued changes, then downloads the newest documents (100 per location by default) from the chosen locations. Documents you archived elsewhere are removed from the Kindle. |
+| **Sync books only** | What [Readwise Books](#readwise-books-plugin) does: reading sessions, highlights, uploads and positions. No articles are downloaded, so it's quicker. |
 | **Browse › Inbox / Later / Shortlist / Archive** | Lists the documents in that location (progress %, ⬇ = not downloaded yet). Tap to open, downloading it first if needed. Long-press to archive, move or delete the local copy. |
 | **Current document** | While reading: Archive, Move to Later/Shortlist/Inbox, or send progress and highlights now. |
 | **Open Readwise folder** | Opens the download folder in the file browser. |
+| **Match books** | Which of your books are matched to one in Readwise Books, see [below](#readwise-books-plugin). |
 | **Check for updates** | Looks for a newer version of the plugins and installs it over Wi-Fi, after asking. |
 
 ## Quicker access
 
-**Put Readwise Reader (and Readwise Books) at the top of the Tools menu.** By default KOReader adds them at the end of Tools (page 2). To move them to the top, copy the two files in [`extras/`](extras) to `koreader/settings/` on the Kindle:
+**Put Readwise at the top of the Tools menu.** By default KOReader adds it at the end of Tools (page 2). To move it to the top, copy the two files in [`extras/`](extras) to `koreader/settings/` on the Kindle:
 
 - `extras/reader_menu_order.lua` → `koreader/settings/reader_menu_order.lua` (menu while reading)
 - `extras/filemanager_menu_order.lua` → `koreader/settings/filemanager_menu_order.lua` (menu in the file browser)
@@ -58,14 +61,17 @@ Then restart KOReader. These files only change the order of the Tools menu. If y
 
 **Use a gesture.** The plugin adds these actions under Settings › Taps and gestures › Gesture manager (pick a gesture, then look under General / Reader):
 
-- Readwise: sync now
+- Readwise: sync now (books and articles, if you have both plugins)
+- Readwise: sync articles only
+- Readwise: sync books only (Readwise Books plugin)
 - Readwise: browse Inbox / Later / Shortlist / Archive
 - Readwise: archive current document (while reading)
-- Readwise Books: sync now (Readwise Books plugin)
 
 For example, a two-finger swipe down for **Readwise: browse Later** opens your Later list from anywhere. To put several on one gesture, choose them together and turn on "Show as quick menu".
 
 ### Settings
+
+These are under **Settings › Articles** when you have both plugins.
 
 - **Documents per location**: Newest 25 / 50 / 100 (default) / 200 / All. Each sync keeps the newest N documents of each location on the Kindle. Older copies you haven't opened or started are removed; anything you've opened in KOReader or have progress on in Readwise is kept. Older documents still appear in Browse (which lists up to the newest 200) and download when you tap them.
 - **Download PDFs and EPUBs**: on by default.
@@ -105,11 +111,19 @@ It also picks up your place from elsewhere: if you've read on in the Readwise Bo
 
 **Set up:** if the Readwise Reader plugin already has your access token, there's nothing to do. Otherwise go to **Tools › Readwise Books › Settings › Set access token**.
 
-**Use:** **Tools › Readwise Books**:
+**Use:** with both plugins, these are in the **Tools › Readwise** menu, with the settings under **Settings › Books** (**Sync now** there syncs articles too). With only this plugin, they're in **Tools › Readwise Books**:
 
 - **Sync now** sends new reading sessions. The first time, it asks whether to send your earlier reading history from KOReader's statistics too, or only sessions from now on.
 - **Match books** lists your books in KOReader and whether each is matched to a book in your Readwise Books library. Books are matched automatically by ISBN (from the EPUB's metadata) or by exact title and author. For a book that isn't matched, tap it to choose the right book from your library, add it to Readwise Books, or not sync it at all. Other than EPUBs from the `Readwise` folder, and the EPUBs you're reading if you turned uploading on, books are never added to your library unless you choose to.
-- **Settings:** moving books between shelves (on by default), uploading the EPUBs you're reading, automatically or only with **Sync now** (off until you say yes, see below), syncing right after you close a book or the Kindle goes to sleep, when Wi-Fi is on (on by default), and the access token.
+- **Settings:** moving books between shelves (on by default), uploading the EPUBs you're reading, automatically or only with **Sync now** (off until you say yes, see below), sending highlights (off until you say yes, see below), syncing right after you close a book or the Kindle goes to sleep, when Wi-Fi is on (on by default), and the access token.
+
+**Highlights:** highlights and notes you make in your EPUBs are sent to Readwise too. The first time there are any, **Sync now** asks; nothing is sent unless you say yes. After that, new ones go with your reading: when you close the book, around sleep, and at **Sync now**.
+
+- If the book's EPUB is in your Readwise account, highlights are added to it, so you see them in the Readwise apps. If a passage isn't found there exactly as in KOReader, and for books without a file, they go in as normal Readwise highlights under the book's title.
+- If you change a note later, the new one is sent only for highlights that were added to the book's file. Highlights you delete or change in KOReader aren't deleted or changed in Readwise.
+- The automatic syncs add only a few highlights to a book's file at a time (10 after closing, 5 around sleep). The rest follow, or all at once with **Sync now**.
+- If KOReader's own **Export highlights and notes** is set to send to Readwise, highlights go in the same way as with that, so Readwise can recognize the ones it already has.
+- Left out: books you chose not to sync, and other formats than EPUB. For documents from the `Readwise` folder, the Readwise Reader plugin sends highlights.
 
 **Uploading EPUBs:** the plugin can upload the EPUBs you're reading to your Readwise account, so you can go on reading them in Readwise Reader and Readwise Books. The first time there's something to upload, it asks; nothing is uploaded unless you say yes. If you said yes in version 1.9.3 or earlier, when only **Sync now** uploaded, it asks once more before uploading automatically.
 

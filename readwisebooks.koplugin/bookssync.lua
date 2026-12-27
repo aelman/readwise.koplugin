@@ -14,6 +14,8 @@ State (a LuaSettings-like store with readSetting/saveSetting/flush):
             Readwise; state is "started", "processing", "done", "failed", or "have" (Readwise
             had a file already); lost = transfers that broke off; wait_until = leave it alone
             until then
+  highlights = { [md5] = { [key] = note or "" if it's in the book's Reader document, or true if
+            it was sent as a separate highlight } } highlights sent (see highlightKey)
   reader_docs = { [md5] = id } the book's file in Readwise Reader
   file_positions = { [md5] = position } last one dealt with for that file (see syncFilePosition)
 
@@ -33,6 +35,8 @@ Sync.iso = iso
 --- @param opts { api, state, db (statistics db or nil), local_books = list of
 --   { md5, file, title, authors, isbns, complete }, device = { type, vendor, model }, now,
 --   upload = true to upload EPUBs, check_epub = function(file) -> "ok"|"locked"|"unreadable",
+--   highlights = true to send highlights (from local_books' annotations), highlight_limit =
+--   how many to add to a Reader document per book, separate_highlights = true to never do that,
 --   busy = md5 of a book being uploaded in the background (its upload is left alone),
 --   sleep = function(seconds), recheck = true to look at file positions already dealt with }
 function Sync:new(opts)
@@ -40,7 +44,7 @@ function Sync:new(opts)
     for k, v in pairs(opts) do o[k] = v end
     o.now = o.now or os.time()
     for _, key in ipairs{ "links", "sent", "shelved", "positions", "unsure", "jumps", "uploads",
-            "reader_docs", "file_positions" } do
+            "reader_docs", "file_positions", "highlights" } do
         if type(o.state:readSetting(key)) ~= "table" then o.state:saveSetting(key, {}) end
     end
     return o
@@ -328,8 +332,9 @@ local function plainTitle(t)
 end
 
 --- The Reader document of a book's file: { id, reading_progress }.
+-- @param search true to search for it in a quick sync too
 -- @return ok, document (nil if there's none, or several it could be) or error
-function Sync:readerDoc(b)
+function Sync:readerDoc(b, search)
     local ids = self:get("reader_docs")
     if ids[b.md5] then
         local ok, doc = self.api:getReaderDoc(ids[b.md5])
@@ -339,7 +344,7 @@ function Sync:readerDoc(b)
     end
     -- a quick sync searches only for a file that's known to be there
     local up = self:get("uploads")[b.md5]
-    if self.api.quick and not (up and (up.state == "done" or up.state == "have")) then return false, "not_looked_up" end
+    if self.api.quick and not search and not (up and (up.state == "done" or up.state == "have")) then return false, "not_looked_up" end
     if not self.reader_epubs then
         local ok, list = self.api:listReaderEpubs()
         if not ok then return false, list end
@@ -428,6 +433,167 @@ function Sync:addJump(md5, percent)
     table.insert(keep, { time = self.now, percent = percent })
     jumps[md5] = keep
     self.state:flush()
+end
+
+-- Highlights -------------------------------------------------------------------
+
+Sync.HIGHLIGHT_BATCH = 100
+
+local function trim(text)
+    return (tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+local function oneLine(text) return trim((tostring(text or ""):gsub("%s+", " "))) end
+
+--- At most `max` bytes, without splitting a letter.
+local function cut(text, max)
+    if #text <= max then return text end
+    while max > 0 and text:byte(max + 1) >= 0x80 and text:byte(max + 1) < 0xC0 do max = max - 1 end
+    return text:sub(1, max)
+end
+
+--- KOReader's local "YYYY-MM-DD HH:MM:SS" as ISO time, or nil.
+local function localToIso(datetime)
+    local y, mo, d, h, mi, s = tostring(datetime):match("(%d+)-(%d+)-(%d+) (%d+):(%d+):(%d+)")
+    if not y then return nil end
+    return iso(os.time{ year = tonumber(y), month = tonumber(mo), day = tonumber(d),
+        hour = tonumber(h), min = tonumber(mi), sec = tonumber(s) })
+end
+
+local function highlightKey(a) return tostring(a.datetime) .. "|" .. tostring(a.pos0) end
+
+--- Highlights in `b` (with b.annotations, KOReader's list) that weren't sent yet, or whose note
+-- changed since, where Readwise can take that. Only EPUBs, and not those from the Readwise
+-- folder: the Readwise Reader plugin sends theirs.
+function Sync:pendingHighlights(b)
+    local link = self:get("links")[b.md5]
+    if b.kind ~= "epub" or b.from_reader or (link and link.skip) then return {} end
+    local sent, out = self:get("highlights")[b.md5] or {}, {}
+    for _, a in ipairs(b.annotations or {}) do
+        if a.drawer and trim(a.text) ~= "" then -- (the others are page bookmarks)
+            local before = sent[highlightKey(a)]
+            if before == nil or (type(before) == "string" and before ~= oneLine(a.note)) then
+                table.insert(out, a)
+            end
+        end
+    end
+    return out
+end
+
+--- Send one book's new highlights: into its Reader document if it has one, else (or if the text
+-- isn't found there) as separate highlights.
+-- @param on_each optional function(number done) -> false to stop
+-- @return number sent, and an error if some are left for later ("aborted" if stopped)
+function Sync:sendBookHighlights(b, on_each)
+    local pending = self:pendingHighlights(b)
+    if #pending == 0 then return 0 end
+    local up = self:get("uploads")[b.md5]
+    if b.md5 == self.busy or (up and (up.state == "started" or up.state == "processing")) then
+        return 0, "uploading" -- its document will be there soon
+    end
+    local all = self:get("highlights")
+    all[b.md5] = all[b.md5] or {}
+    local sent, count, separate = all[b.md5], 0, {}
+
+    local doc
+    -- KOReader's own export to Readwise can't use the document: adding to it as well would show
+    -- the ones sent that way twice
+    if not self.separate_highlights then
+        local ok, found = self:readerDoc(b, true)
+        if not ok then return 0, found end
+        doc = found
+    end
+    local tried, err = 0, nil
+    for _, a in ipairs(pending) do
+        local before = sent[highlightKey(a)]
+        if not doc then
+            if before == nil then table.insert(separate, a) else sent[highlightKey(a)] = true end
+        else
+            -- one request each, so quiet syncs do only a few
+            if self.highlight_limit and tried >= self.highlight_limit then err = "later" break end
+            tried = tried + 1
+            local note = oneLine(a.note)
+            local ok, res, code = self.api:createReaderHighlight(doc.id, oneLine(a.text),
+                (note ~= "" or before) and cut(note, 8191) or nil)
+            if ok then
+                sent[highlightKey(a)] = note
+                count = count + 1
+                self.state:flush()
+            elseif code == 400 or code == 404 or code == 413 or code == 422 then
+                if before then sent[highlightKey(a)] = true else table.insert(separate, a) end
+            else
+                err = res
+                break
+            end
+            if on_each and on_each(count) == false then err = "aborted" break end
+        end
+    end
+
+    -- the same details as KOReader's export sends, so Readwise recognizes those
+    local function item(a)
+        local note = trim(a.note)
+        local authors = b.authors and b.authors ~= "" and cut(b.authors, 1024) or nil
+        return { text = cut(trim(a.text), 8191), note = note ~= "" and cut(note, 8191) or nil,
+            title = cut(b.title or b.file:match("[^/]+$"):gsub("%.[^.]*$", ""), 511), author = authors,
+            source_type = "koreader", category = "books",
+            location = type(a.pageno) == "number" and math.floor(a.pageno) or nil, location_type = "order",
+            highlighted_at = localToIso(a.datetime) }
+    end
+    local function send(list)
+        local items = {}
+        for i, a in ipairs(list) do items[i] = item(a) end
+        local ok, res, code = self.api:createHighlights(items)
+        if ok then
+            for _, a in ipairs(list) do sent[highlightKey(a)] = true end
+            count = count + #list
+        elseif code == 400 or code == 413 or code == 422 then
+            if #list == 1 then
+                logger.warn("Readwise Books: highlight refused, HTTP", code)
+                sent[highlightKey(list[1])] = true -- it would be refused again
+            else -- find the one it's about
+                for _, a in ipairs(list) do
+                    local one_err = send({ a })
+                    if one_err then return one_err end
+                end
+            end
+        else
+            return res or "http_error"
+        end
+        self.state:flush()
+    end
+    if err ~= "aborted" then
+        for i = 1, #separate, Sync.HIGHLIGHT_BATCH do
+            local part = {}
+            for j = i, math.min(i + Sync.HIGHLIGHT_BATCH - 1, #separate) do table.insert(part, separate[j]) end
+            local send_err = send(part)
+            if send_err then err = send_err break end
+        end
+    end
+    self.state:flush()
+    return count, err
+end
+
+--- Send the new highlights of all local_books. Trouble here doesn't stop the rest of the sync.
+-- @return false if you stopped it
+function Sync:sendHighlights(stats, progress)
+    if not self.highlights then return true end
+    for _, b in ipairs(self.local_books or {}) do
+        local n = #self:pendingHighlights(b)
+        if n > 0 then
+            local function text(done) return string.format("Sending highlights: %d of %d\n%s", done, n, b.title or "") end
+            if progress(text(0)) == false then return false end
+            local sent, err = self:sendBookHighlights(b, function(done) return progress(text(done), "update") end)
+            stats.highlights = stats.highlights + sent
+            if err == "aborted" then return false end
+            if err and err ~= "uploading" then
+                stats.highlights_left = true
+                if err ~= "later" then
+                    logger.warn("Readwise Books: sending highlights failed", err)
+                    break
+                end
+            end
+        end
+    end
+    return true
 end
 
 -- Uploading EPUBs ------------------------------------------------------------
@@ -638,7 +804,7 @@ function Sync:uploadEpubs(books, by_id, stats, progress)
 end
 
 local function newStats()
-    return { sessions = 0, books = 0, shelved = 0, unmatched = {}, missing = {}, added = {}, add_failed = {},
+    return { sessions = 0, books = 0, shelved = 0, highlights = 0, unmatched = {}, missing = {}, added = {}, add_failed = {},
         uploaded = {}, upload_failed = {}, processing = {}, locked = {}, unreadable = {}, too_large = {},
         placed = {} }
 end
@@ -747,6 +913,7 @@ function Sync:run(progress)
     end
     local up_ok, up_err = self:applyShelves(shelf_updates, stats)
     if not up_ok then return nil, up_err end
+    if self:sendHighlights(stats, progress) == false then return nil, "aborted" end
     self.state:saveSetting("last_sync", self.now)
     self.state:flush()
     return stats

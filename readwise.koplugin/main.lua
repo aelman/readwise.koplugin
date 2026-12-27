@@ -35,6 +35,7 @@ local NAMES = Sync.LOCATION_NAMES
 local Readwise = WidgetContainer:extend{
     name = "readwise",
     is_doc_only = false,
+    has_books_menu = true, -- tells the Readwise Books plugin that its menu is part of this one
 }
 
 --- Folders searched for readwise_token.txt: the Kindle's USB root, the koreader
@@ -73,6 +74,9 @@ function Readwise:init()
     self.ui.menu:registerToMainMenu(self)
     Dispatcher:registerAction("readwise_sync", {
         category = "none", event = "ReadwiseSync", title = _("Readwise: sync now"), general = true,
+    })
+    Dispatcher:registerAction("readwise_sync_articles", {
+        category = "none", event = "ReadwiseSyncArticles", title = _("Readwise: sync articles only"), general = true,
     })
     Dispatcher:registerAction("readwise_archive", {
         category = "none", event = "ReadwiseArchiveCurrent", title = _("Readwise: archive current document"), reader = true,
@@ -282,7 +286,7 @@ end
 function Readwise:requireToken()
     if self:hasToken() then return true end
     UIManager:show(InfoMessage:new{
-        text = _("Set your Readwise access token first:\nReadwise Reader › Settings › Access token.\n\nGet it at readwise.io/access_token"),
+        text = _("Set your Readwise access token first:\nReadwise menu › Settings › Access token.\n\nGet it at readwise.io/access_token"),
     })
     return false
 end
@@ -373,151 +377,183 @@ function Readwise:addToMainMenu(menu_items)
         }
     end
 
-    menu_items.readwise = {
-        text = _("Readwise Reader"),
-        sorting_hint = "tools",
-        sub_item_table = {
-            {
-                text = _("Sync now"),
-                callback = function() self:onReadwiseSync() end,
-            },
-            {
-                text = _("Browse"),
-                sub_item_table = browse_items,
-            },
-            {
-                text = _("Current document"),
-                enabled_func = function() return self:currentEntry() ~= nil end,
-                sub_item_table = {
-                    {
-                        text = _("Archive"),
-                        enabled_func = function()
-                            local e = self:currentEntry()
-                            return e ~= nil and e.location ~= "archive"
-                        end,
-                        callback = function() self:moveCurrent("archive") end,
-                    },
-                    moveItem("later"),
-                    moveItem("shortlist"),
-                    moveItem("new"),
-                    {
-                        text = _("Send progress and highlights now"),
-                        callback = function() self:pushCurrent(true) end,
-                    },
+    local items = {
+        {
+            text = _("Sync now"),
+            callback = function() self:onReadwiseSync() end,
+        },
+        {
+            text = _("Browse"),
+            sub_item_table = browse_items,
+        },
+        {
+            text = _("Current document"),
+            enabled_func = function() return self:currentEntry() ~= nil end,
+            sub_item_table = {
+                {
+                    text = _("Archive"),
+                    enabled_func = function()
+                        local e = self:currentEntry()
+                        return e ~= nil and e.location ~= "archive"
+                    end,
+                    callback = function() self:moveCurrent("archive") end,
                 },
-            },
-            {
-                text = _("Open Readwise folder"),
-                callback = function() self:goToFolder() end,
-            },
-            {
-                text = _("Check for updates"),
-                keep_menu_open = true,
-                callback = function() self:checkForUpdates() end,
-            },
-            {
-                text = _("Settings"),
-                sub_item_table = {
-                    {
-                        text_func = function()
-                            return self:hasToken() and _("Access token (set)") or _("Access token (not set)")
-                        end,
-                        keep_menu_open = true,
-                        callback = function(touchmenu) self:editToken(touchmenu) end,
-                    },
-                    {
-                        text = _("Test connection"),
-                        callback = function() self:testConnection() end,
-                    },
-                    {
-                        text = _("Locations to download"),
-                        sub_item_table = location_items,
-                    },
-                    {
-                        text_func = function()
-                            local n = self.lib:get("max_per_location") or 0
-                            return T(_("Documents per location: %1"), n == 0 and _("all") or n)
-                        end,
-                        sub_item_table = cap_items,
-                    },
-                    {
-                        text_func = function() return T(_("Download folder: %1"), self.lib:getDirectory()) end,
-                        keep_menu_open = true,
-                        callback = function(touchmenu) self:chooseFolder(touchmenu) end,
-                    },
-                    {
-                        text = _("Images"),
-                        sub_item_table = {
-                            toggle(_("Download images"), "images"),
-                            {
-                                text = _("Also in emails and newsletters"),
-                                enabled_func = function() return self.lib:get("images") == true end,
-                                checked_func = function() return self.lib:get("images_email") == true end,
-                                callback = function()
-                                    local on = not self.lib:get("images_email")
-                                    self.lib:set("images_email", on)
-                                    if on then
-                                        UIManager:show(InfoMessage:new{
-                                            text = _("Images in newsletters often include trackers, which tell the sender when you opened it."),
-                                        })
-                                    end
-                                end,
-                            },
-                            toggle(_("Covers from Readwise"), "covers"),
-                            {
-                                text = _("Added at next sync, also to unopened ones"),
-                                enabled = false,
-                            },
-                        },
-                    },
-                    {
-                        text = _("KOReader collections"),
-                        sub_item_table = {
-                            {
-                                text = _("Collection for each location"),
-                                checked_func = function() return self.lib:get("collections") == true end,
-                                callback = function()
-                                    self.lib:set("collections", not self.lib:get("collections"))
-                                    self:updateCollections()
-                                end,
-                            },
-                            {
-                                text = _("Collection for each tag"),
-                                enabled_func = function() return self.lib:get("collections") == true end,
-                                checked_func = function() return self.lib:get("tag_collections") == true end,
-                                callback = function()
-                                    self.lib:set("tag_collections", not self.lib:get("tag_collections"))
-                                    self:updateCollections()
-                                end,
-                            },
-                            {
-                                text = _("Collection for books (PDFs and EPUBs)"),
-                                enabled_func = function() return self.lib:get("collections") == true end,
-                                checked_func = function() return self.lib:get("book_collection") == true end,
-                                callback = function()
-                                    self.lib:set("book_collection", not self.lib:get("book_collection"))
-                                    self:updateCollections()
-                                end,
-                            },
-                        },
-                    },
-                    toggle(_("Download PDFs and EPUBs"), "include_pdf_epub"),
-                    toggle(_("Archive in Readwise when marked finished"), "archive_when_finished"),
-                    toggle(_("Delete local copy when archived"), "delete_when_archived"),
-                    toggle(_("Send progress and highlights on close"), "sync_on_close"),
-                    {
-                        text = _("Re-download everything on next sync"),
-                        keep_menu_open = true,
-                        callback = function()
-                            UIManager:show(ConfirmBox:new{
-                                text = _("Forget the last sync time? The next sync will check all documents again. Files you already have are kept."),
-                                ok_callback = function() self.lib:set("last_sync", nil) end,
-                            })
-                        end,
-                    },
+                moveItem("later"),
+                moveItem("shortlist"),
+                moveItem("new"),
+                {
+                    text = _("Send progress and highlights now"),
+                    callback = function() self:pushCurrent(true) end,
                 },
             },
         },
+        {
+            part = "folder",
+            text = _("Open Readwise folder"),
+            callback = function() self:goToFolder() end,
+        },
+        {
+            text = _("Check for updates"),
+            keep_menu_open = true,
+            callback = function() self:checkForUpdates() end,
+        },
+        {
+            part = "settings",
+            text = _("Settings"),
+            sub_item_table = {
+                {
+                    text_func = function()
+                        return self:hasToken() and _("Access token (set)") or _("Access token (not set)")
+                    end,
+                    keep_menu_open = true,
+                    callback = function(touchmenu) self:editToken(touchmenu) end,
+                },
+                {
+                    text = _("Test connection"),
+                    callback = function() self:testConnection() end,
+                },
+                {
+                    text = _("Locations to download"),
+                    sub_item_table = location_items,
+                },
+                {
+                    text_func = function()
+                        local n = self.lib:get("max_per_location") or 0
+                        return T(_("Documents per location: %1"), n == 0 and _("all") or n)
+                    end,
+                    sub_item_table = cap_items,
+                },
+                {
+                    text_func = function() return T(_("Download folder: %1"), self.lib:getDirectory()) end,
+                    keep_menu_open = true,
+                    callback = function(touchmenu) self:chooseFolder(touchmenu) end,
+                },
+                {
+                    text = _("Images"),
+                    sub_item_table = {
+                        toggle(_("Download images"), "images"),
+                        {
+                            text = _("Also in emails and newsletters"),
+                            enabled_func = function() return self.lib:get("images") == true end,
+                            checked_func = function() return self.lib:get("images_email") == true end,
+                            callback = function()
+                                local on = not self.lib:get("images_email")
+                                self.lib:set("images_email", on)
+                                if on then
+                                    UIManager:show(InfoMessage:new{
+                                        text = _("Images in newsletters often include trackers, which tell the sender when you opened it."),
+                                    })
+                                end
+                            end,
+                        },
+                        toggle(_("Covers from Readwise"), "covers"),
+                        {
+                            text = _("Added at next sync, also to unopened ones"),
+                            enabled = false,
+                        },
+                    },
+                },
+                {
+                    text = _("KOReader collections"),
+                    sub_item_table = {
+                        {
+                            text = _("Collection for each location"),
+                            checked_func = function() return self.lib:get("collections") == true end,
+                            callback = function()
+                                self.lib:set("collections", not self.lib:get("collections"))
+                                self:updateCollections()
+                            end,
+                        },
+                        {
+                            text = _("Collection for each tag"),
+                            enabled_func = function() return self.lib:get("collections") == true end,
+                            checked_func = function() return self.lib:get("tag_collections") == true end,
+                            callback = function()
+                                self.lib:set("tag_collections", not self.lib:get("tag_collections"))
+                                self:updateCollections()
+                            end,
+                        },
+                        {
+                            text = _("Collection for books (PDFs and EPUBs)"),
+                            enabled_func = function() return self.lib:get("collections") == true end,
+                            checked_func = function() return self.lib:get("book_collection") == true end,
+                            callback = function()
+                                self.lib:set("book_collection", not self.lib:get("book_collection"))
+                                self:updateCollections()
+                            end,
+                        },
+                    },
+                },
+                toggle(_("Download PDFs and EPUBs"), "include_pdf_epub"),
+                toggle(_("Archive in Readwise when marked finished"), "archive_when_finished"),
+                toggle(_("Delete local copy when archived"), "delete_when_archived"),
+                toggle(_("Send progress and highlights on close"), "sync_on_close"),
+                {
+                    text = _("Re-download everything on next sync"),
+                    keep_menu_open = true,
+                    callback = function()
+                        UIManager:show(ConfirmBox:new{
+                            text = _("Forget the last sync time? The next sync will check all documents again. Files you already have are kept."),
+                            ok_callback = function() self.lib:set("last_sync", nil) end,
+                        })
+                    end,
+                },
+            },
+        },
+    }
+    local books = self:books()
+    if books then self:addBooksToMenu(items, books) end
+    menu_items.readwise = {
+        text = books and _("Readwise") or _("Readwise Reader"),
+        sorting_hint = "tools",
+        sub_item_table = items,
+    }
+end
+
+--- The Readwise Books plugin, if it's there and its menu and sync can be part of this one.
+function Readwise:books()
+    local books = self.ui.readwisebooks
+    return books and books.menuParts and books.runSync and books or nil
+end
+
+--- Make the menu one for both plugins: syncs for both and each, Match books, and the settings
+-- for articles and books in submenus (the token is shared).
+function Readwise:addBooksToMenu(items, books)
+    local parts = books:menuParts()
+    table.insert(items, 2, { text = _("Sync articles only"), callback = function() self:onReadwiseSyncArticles() end })
+    table.insert(items, 3, { text = _("Sync books only"), callback = function() books:syncNow() end, separator = true })
+    local settings, at
+    for i, item in ipairs(items) do
+        if item.part == "folder" then at = i end
+        if item.part == "settings" then settings = item end
+    end
+    table.insert(items, at + 1, parts.match)
+    table.insert(items, parts.last_sync)
+    local all = settings.sub_item_table
+    settings.sub_item_table = {
+        all[1], all[2], -- the token, and testing it
+        { text = _("Articles"), sub_item_table = { unpack(all, 3) } },
+        { text = _("Books"), sub_item_table = parts.settings },
     }
 end
 
@@ -588,40 +624,71 @@ end
 
 -- Sync --------------------------------------------------------------------
 
-function Readwise:onReadwiseSync()
+--- The sync of articles, online and in Trapper:wrap.
+-- @return the summary's lines, or nil, an error text and "aborted" if you stopped it
+function Readwise:runSync()
+    self.syncing = true
+    local ok, stats, err = pcall(function()
+        -- save any pending progress/highlights for the open document first
+        if self:currentEntry() then self:collectCurrent() end
+        return self:getSync():syncAll(function(text) return Trapper:info(text) end)
+    end)
+    self.syncing = nil
+    if not ok then stats, err = nil, stats end
+    Trapper:clear()
+    if not stats then return nil, T(_("Readwise sync failed: %1"), tostring(err)), err end
+    self:updateCollections()
+    self:announceCovers()
+    local lines = { T(_("Downloaded: %1"), stats.downloaded) }
+    if (stats.images or 0) > 0 then table.insert(lines, T(_("Images added to: %1"), stats.images)) end
+    if (stats.covers or 0) > 0 then table.insert(lines, T(_("Covers added: %1"), stats.covers)) end
+    if stats.sent > 0 then table.insert(lines, T(_("Changes sent: %1"), stats.sent)) end
+    if stats.removed > 0 then table.insert(lines, T(_("Removed (archived): %1"), stats.removed)) end
+    if (stats.trimmed or 0) > 0 then
+        table.insert(lines, T(_("Older unread copies removed: %1"), stats.trimmed))
+    end
+    if stats.failed > 0 then table.insert(lines, T(_("Failed: %1"), stats.failed)) end
+    local queued = #self.lib:queue()
+    if queued > 0 then table.insert(lines, T(_("Still queued: %1"), queued)) end
+    return table.concat(lines, "\n")
+end
+
+function Readwise:onReadwiseSyncArticles()
     if not self:requireToken() then return true end
     NetworkMgr:runWhenOnline(function()
         Trapper:wrap(function()
-            -- save any pending progress/highlights for the open document first
-            if self:currentEntry() then self:collectCurrent() end
-            self.syncing = true
-            local ok, stats, err = pcall(function()
-                return self:getSync():syncAll(function(text) return Trapper:info(text) end)
+            local text, err_text, err = self:runSync()
+            if text then
+                UIManager:show(InfoMessage:new{ text = _("Readwise sync complete") .. "\n\n" .. text, timeout = 4 })
+                self:refreshFileManager()
+            elseif err ~= "aborted" then
+                UIManager:show(InfoMessage:new{ text = err_text })
+            end
+        end)
+    end)
+    return true
+end
+
+--- Sync now: books (quick) and then articles, or just articles without the Books plugin.
+-- Trouble with one doesn't keep the other from syncing; stopping it stops both.
+function Readwise:onReadwiseSync()
+    local books = self:books()
+    if not books then return self:onReadwiseSyncArticles() end
+    if not self:requireToken() then return true end
+    books:prepareSync(function()
+        NetworkMgr:runWhenOnline(function()
+            Trapper:wrap(function()
+                local books_text, books_error, err = books:runSync()
+                if err == "aborted" then return end
+                local text, articles_error
+                text, articles_error, err = self:runSync()
+                if err == "aborted" then articles_error = _("Stopped.") end
+                UIManager:show(InfoMessage:new{
+                    text = _("Books") .. "\n" .. (books_text or books_error)
+                        .. "\n\n" .. _("Articles") .. "\n" .. (text or articles_error),
+                })
+                if text then self:refreshFileManager() end
             end)
-            self.syncing = nil
-            if not ok then stats, err = nil, stats end
-            Trapper:clear()
-            if not stats then
-                if err ~= "aborted" then
-                    UIManager:show(InfoMessage:new{ text = T(_("Readwise sync failed: %1"), tostring(err)) })
-                end
-                return
-            end
-            self:updateCollections()
-            self:announceCovers()
-            local lines = { T(_("Downloaded: %1"), stats.downloaded) }
-            if (stats.images or 0) > 0 then table.insert(lines, T(_("Images added to: %1"), stats.images)) end
-            if (stats.covers or 0) > 0 then table.insert(lines, T(_("Covers added: %1"), stats.covers)) end
-            if stats.sent > 0 then table.insert(lines, T(_("Changes sent: %1"), stats.sent)) end
-            if stats.removed > 0 then table.insert(lines, T(_("Removed (archived): %1"), stats.removed)) end
-            if (stats.trimmed or 0) > 0 then
-                table.insert(lines, T(_("Older unread copies removed: %1"), stats.trimmed))
-            end
-            if stats.failed > 0 then table.insert(lines, T(_("Failed: %1"), stats.failed)) end
-            local queued = #self.lib:queue()
-            if queued > 0 then table.insert(lines, T(_("Still queued: %1"), queued)) end
-            UIManager:show(InfoMessage:new{ text = _("Readwise sync complete") .. "\n\n" .. table.concat(lines, "\n"), timeout = 4 })
-            self:refreshFileManager()
         end)
     end)
     return true

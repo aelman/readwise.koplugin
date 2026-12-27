@@ -645,7 +645,8 @@ do
     local shown, notes, tasks, online = {}, {}, {}, true
     local function widget(kind) return { new = function(_, o) o.kind = kind return o end } end
     package.loaded["datastorage"] = { getSettingsDir = function() return sdir end, getDataDir = function() return tmp end }
-    package.loaded["device"] = { home_dir = tmp }
+    local no = function() return false end
+    package.loaded["device"] = { home_dir = tmp, hasEinkScreen = no, isKindle = no, isKobo = no, isPocketBook = no, isRemarkable = no }
     package.loaded["dispatcher"] = { registerAction = function() end }
     package.loaded["ui/network/manager"] = { isConnected = function() return online end, isOnline = function() return online end }
     package.loaded["ui/uimanager"] = { show = function(_, x) table.insert(shown, x) end,
@@ -737,6 +738,155 @@ do
     check(#tasks == 1, "background: one timer")
     me:cancelUploadCheck()
     check(#tasks == 0, "background: timer stopped")
+
+    -- 13. highlights
+    local calls13, reject, down = {}, {}, nil
+    local hapi = {
+        readerdocs = { { id = "h1", title = "Hi Book", reading_progress = 0 } },
+        listReaderEpubs = function(self) if down then return false, "network_error" end return true, self.readerdocs end,
+        getReaderDoc = function(self, id) for _, d in ipairs(self.readerdocs) do if d.id == id then return true, d end end return true, nil end,
+        createReaderHighlight = function(_, id, text, note)
+            if down then return false, "network_error" end
+            if reject[text] then return false, "http_error", 400 end
+            table.insert(calls13, { id = id, text = text, note = note }) return true, {}, 201
+        end,
+        createHighlights = function(_, items)
+            if down then return false, "network_error" end
+            for _, it in ipairs(items) do if it.text == "bad" then return false, "http_error", 400 end end
+            for _, it in ipairs(items) do table.insert(calls13, it) end
+            return true, {}, 200
+        end,
+    }
+    local function hl(text, sec, note, drawer) return { text = text, note = note, drawer = drawer or "lighten", pageno = 7,
+        datetime = "2026-12-20 10:00:" .. string.format("%02d", sec), pos0 = "/body/p[" .. sec .. "]" } end
+    local hbook = { md5 = "h", file = "/b/hi.epub", title = "Hi Book", authors = "Au Thor", kind = "epub",
+        annotations = { hl("One  passage\nhere", 1, "my note"), hl("two", 2), hl("a bookmark", 3), hl("", 4) } }
+    hbook.annotations[3].drawer = nil
+    local hst = newState()
+    local function hsync(opts) local o = { api = hapi, state = hst } for k, v in pairs(opts or {}) do o[k] = v end return Sync:new(o) end
+    local n, herr = hsync():sendBookHighlights(hbook)
+    check(n == 2 and not herr and calls13[1].id == "h1" and calls13[1].text == "One passage here" and calls13[1].note == "my note"
+        and calls13[2].note == nil, "highlights: added to the book's document, bookmarks left out")
+    check(hsync():sendBookHighlights(hbook) == 0 and #calls13 == 2, "highlights: sent once")
+    hbook.annotations[2].note = "later note"
+    check(hsync():sendBookHighlights(hbook) == 1 and calls13[3].text == "two" and calls13[3].note == "later note", "highlights: changed note sent")
+    hbook.annotations[2].note = nil
+    check(hsync():sendBookHighlights(hbook) == 1 and calls13[4].note == "", "highlights: removed note cleared")
+    table.insert(hbook.annotations, hl("not found", 5, "n"))
+    reject["not found"] = true
+    check(hsync():sendBookHighlights(hbook) == 1 and calls13[5].title == "Hi Book" and calls13[5].source_type == "koreader"
+        and calls13[5].author == "Au Thor" and calls13[5].category == "books" and calls13[5].location == 7
+        and calls13[5].highlighted_at:match("^2026%-12%-%d%dT%d%d:%d%d:05Z$"), "highlights: text not found goes in separately")
+    hbook.annotations[5].note = "x"
+    check(hsync():sendBookHighlights(hbook) == 0, "highlights: a separate one isn't sent again for its note")
+    -- no document; one Readwise refuses doesn't block the others
+    calls13, hst = {}, newState()
+    local other = { md5 = "o", file = "/b/Other.epub", kind = "epub", annotations = { hl("fine", 1), hl("bad", 2), hl("ok", 3) } }
+    n = hsync():sendBookHighlights(other)
+    check(#calls13 == 2 and calls13[1].title == "Other" and hsync():sendBookHighlights(other) == 0, "highlights: without a document; a refused one is dropped")
+    -- KOReader's exporter in use
+    calls13, hst = {}, newState()
+    hsync{ separate_highlights = true }:sendBookHighlights(hbook)
+    check(#calls13 == 3 and calls13[1].id == nil and calls13[1].text == "One  passage\nhere", "highlights: same as KOReader's export when that's used")
+    -- trouble, limits, uploads
+    calls13, hst, down = {}, newState(), true
+    n, herr = hsync():sendBookHighlights(hbook)
+    check(n == 0 and herr == "network_error" and #hsync():pendingHighlights(hbook) == 3, "highlights: kept when offline")
+    down = nil
+    n, herr = hsync{ highlight_limit = 1 }:sendBookHighlights(hbook)
+    check(n == 1 and herr == "later" and #hsync():pendingHighlights(hbook) == 2, "highlights: a few at a time in quiet syncs")
+    hst:saveSetting("uploads", { h = { state = "processing" } })
+    n, herr = hsync():sendBookHighlights(hbook)
+    check(n == 0 and herr == "uploading", "highlights: wait for the book's upload")
+    hst:saveSetting("uploads", {})
+    hst:saveSetting("links", { h = { skip = true } })
+    check(hsync():sendBookHighlights(hbook) == 0, "highlights: not for books you don't sync")
+    hst:saveSetting("links", {})
+    check(#hsync():pendingHighlights({ md5 = "f", kind = "epub", from_reader = true, annotations = hbook.annotations }) == 0
+        and #hsync():pendingHighlights({ md5 = "p", kind = "pdf", annotations = hbook.annotations }) == 0, "highlights: only your own EPUBs")
+    local hstats = { highlights = 0 }
+    check(hsync{ local_books = { hbook } }:sendHighlights(hstats, function() end) and hstats.highlights == 0, "highlights: nothing unless it's on")
+    check(hsync{ local_books = { hbook }, highlights = true }:sendHighlights(hstats, function() return false end) == false, "highlights: can be stopped")
+
+    -- 14. one menu and one sync for both plugins
+    store2:saveSetting("uploads", { auto = { state = "done" } })
+    os.remove(sdir .. "/readwisebooks_upload.lua")
+    package.path = plugin .. "/../readwise.koplugin/?.lua;" .. package.path
+    local wrapped = { wrap = function(_, f) f() end, info = function() return true end, clear = function() end, reset = function() end }
+    package.loaded["ui/trapper"] = wrapped
+    package.loaded["ui/network/manager"].runWhenOnline = function(_, f) f() end
+    local Books = dofile(plugin .. "/main.lua")
+    Books.store = store2
+    package.loaded["readwiseapi"] = { new = function() return {} end }
+    package.loaded["ltn12"], package.loaded["socketutil"], package.loaded["socket.http"] = {}, {}, {}
+    local Reader = dofile(plugin .. "/../readwise.koplugin/main.lua")
+    local function texts(items) local out = {} for _, it in ipairs(items) do table.insert(out, it.text or it.text_func()) end return out end
+    local ui = { document = nil }
+    local libdata = { token = "x", locations = {}, max_per_location = 100 }
+    ui.readwise = setmetatable({ ui = ui, lib = { get = function(_, k) return libdata[k] end, getDirectory = function() return tmp end,
+        queue = function() return {} end, findByPath = function() end } }, { __index = Reader })
+    ui.readwisebooks = setmetatable({ ui = ui }, { __index = Books })
+    local items = {}
+    ui.readwisebooks:addToMainMenu(items) ui.readwise:addToMainMenu(items)
+    local top = texts(items.readwise.sub_item_table)
+    check(items.readwisebooks == nil and items.readwise.text == "Readwise" and table.concat(top, "|", 1, 8)
+        == "Sync now|Sync articles only|Sync books only|Browse|Current document|Open Readwise folder|Match books|Check for updates"
+        and top[9] == "Settings" and top[10]:find("^Books") and #top == 10, "menu: one for both")
+    local set = items.readwise.sub_item_table[9].sub_item_table
+    check(table.concat(texts(set), "|") == "Access token (set)|Test connection|Articles|Books" and #set[3].sub_item_table >= 9
+        and texts(set[3].sub_item_table)[1] == "Locations to download" and #set[4].sub_item_table == 6, "menu: settings of both")
+    local only = {}
+    setmetatable({ ui = {} }, { __index = Books }):addToMainMenu(only)
+    check(only.readwisebooks.text == "Readwise Books" and #only.readwisebooks.sub_item_table == 4, "menu: only Readwise Books")
+    only = {}
+    setmetatable({ ui = {}, lib = ui.readwise.lib }, { __index = Reader }):addToMainMenu(only)
+    check(only.readwise.text == "Readwise Reader" and #only.readwise.sub_item_table == 6, "menu: only Readwise Reader")
+    only = {}
+    setmetatable({ ui = { readwise = {} } }, { __index = Books }):addToMainMenu(only)
+    check(only.readwisebooks ~= nil, "menu: with an older Readwise Reader")
+
+    local order = {}
+    ui.readwise.updateCollections = function() end
+    ui.readwise.announceCovers = function() end
+    ui.readwise.refreshFileManager = function() end
+    ui.readwise.getSync = function() return { syncAll = function() table.insert(order, "articles")
+        if ui.fail then return nil, "network_error" end return { downloaded = 3, sent = 0, removed = 0, failed = 0 } end } end
+    local realNew = Books.newSync
+    ui.readwisebooks.prepareSync = function(_, f) table.insert(order, "asked") f() end
+    ui.readwisebooks.newSync = function() return { run = function() table.insert(order, "books")
+        if ui.books_fail then return nil, ui.books_fail end
+        return { sessions = 2, books = 1, highlights = 4, matched = 0, shelved = 0, added = {}, add_failed = {}, uploaded = {}, processing = {}, upload_failed = {},
+            locked = {}, unreadable = {}, too_large = {}, placed = {}, missing = {}, unmatched = {} } end } end
+    shown = {}
+    package.loaded["ui/uimanager"].show = function(_, x) table.insert(shown, x) end
+    ui.readwise:onReadwiseSync()
+    check(table.concat(order, ",") == "asked,books,articles" and #shown == 1 and shown[1].text:find("Sent 2 reading sessions", 1, true)
+        and shown[1].text:find("Highlights sent: 4", 1, true) and shown[1].text:find("Downloaded: 3", 1, true), "sync: both, one summary")
+    ui.books_fail, order, shown = "forbidden", {}, {}
+    ui.readwise:onReadwiseSync()
+    check(order[3] == "articles" and shown[1].text:find("doesn't have Readwise Books", 1, true) and shown[1].text:find("Downloaded: 3", 1, true), "sync: articles go on without books")
+    ui.books_fail, ui.fail, shown = nil, true, {}
+    ui.readwise:onReadwiseSync()
+    check(shown[1].text:find("Sent 2 reading sessions", 1, true) and shown[1].text:find("sync failed", 1, true), "sync: books done when articles fail")
+    ui.books_fail, order, shown = "aborted", {}, {}
+    ui.readwise:onReadwiseSync()
+    check(#order == 2 and #shown == 0, "sync: stopping stops both")
+    ui.fail, order = nil, {}
+    ui.readwise:onReadwiseSyncArticles()
+    check(#order == 1 and order[1] == "articles", "sync: articles only")
+
+    -- the question about highlights
+    ui.readwisebooks.newSync = realNew
+    ui.readwisebooks.localBooks = function() return { hbook } end
+    ui.readwisebooks.prepareSync = nil
+    package.loaded["ui/widget/confirmbox"] = widget("confirm")
+    store2:saveSetting("highlights", {})
+    shown = {}
+    local ready = 0
+    ui.readwisebooks:prepareSync(function() ready = ready + 1 end)
+    check(#shown == 1 and shown[1].text:find("send now: 3 (in 1 books)", 1, true) and ready == 0, "highlights: asks once at Sync now")
+    shown[1].ok_callback()
+    check(ready == 1 and store2:readSetting("send_highlights") == true, "highlights: Yes goes on with the sync")
     sdb:close()
     w:close(); db:close()
 end

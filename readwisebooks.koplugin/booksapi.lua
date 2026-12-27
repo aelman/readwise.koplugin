@@ -198,6 +198,22 @@ function API:setReaderProgress(id, position)
     return self:request("PATCH", READER .. "/update/" .. urlencode(id) .. "/", { reading_progress = position }, true)
 end
 
+--- Highlight a passage in a Reader document (or, if it's highlighted already, set its note).
+-- Readwise refuses text that isn't in the document exactly like that.
+-- @return ok, error, http_code
+function API:createReaderHighlight(id, text, note)
+    local ok, res, code = self:request("POST", READER .. "/save/", { parent_id = id, content = text,
+        notes = note, saved_using = "koreader" }, true)
+    return ok, res, code
+end
+
+--- Add highlights that aren't tied to a Reader document. Readwise leaves out ones it has
+-- already, going by title, author, text and source_url.
+-- @return ok, error, http_code
+function API:createHighlights(items)
+    return self:request("POST", "https://readwise.io/api/v2/highlights/", { highlights = items }, true)
+end
+
 --- Start uploading an EPUB. Readwise allows 10 an hour, so this doesn't wait when limited.
 -- @return ok, { upload = { id }, upload_url, upload_headers } or error
 function API:createUpload(file_name, size)

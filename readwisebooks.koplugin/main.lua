@@ -63,7 +63,7 @@ end
 
 function ReadwiseBooks:onDispatcherRegisterActions()
     Dispatcher:registerAction("readwise_books_sync", { category = "none", event = "ReadwiseBooksSync",
-        title = _("Readwise Books: sync now"), general = true })
+        title = _("Readwise: sync books only"), general = true })
 end
 
 function ReadwiseBooks:onReadwiseBooksSync()
@@ -161,6 +161,8 @@ function ReadwiseBooks:localBook(file, skip_dir)
         size = lfs.attributes(file, "size"),
         percent = open and self:currentPercent() or ds:readSetting("percent_finished"),
         from_reader = from_reader or nil, kind = ext,
+        annotations = open and self.ui.annotation and self.ui.annotation.annotations
+            or ds:readSetting("annotations"),
     }
 end
 
@@ -200,6 +202,12 @@ function ReadwiseBooks:flushStats()
     if st and st.insertDB then pcall(st.insertDB, st) end
 end
 
+--- Whether KOReader's own export of highlights sends to Readwise too.
+local function exporterUsed()
+    local exporter = G_reader_settings and G_reader_settings:readSetting("exporter")
+    return exporter and exporter.readwise and exporter.readwise.enabled and true or false
+end
+
 --- @param manual true for Sync now: uploads EPUBs too, if that's turned on, and checks that
 --   positions set earlier are still there
 function ReadwiseBooks:newSync(manual)
@@ -212,11 +220,13 @@ function ReadwiseBooks:newSync(manual)
         busy = ReadwiseBooks.upload_job and ReadwiseBooks.upload_job.md5,
         check_epub = Epub.check, sleep = socket.sleep,
         update_shelves = state():readSetting("update_shelves") ~= false,
+        highlights = state():readSetting("send_highlights") == true,
+        highlight_limit = not manual and 10 or nil, separate_highlights = exporterUsed(),
     }, db
 end
 
 local ERRORS = {
-    no_token = _("No Readwise access token. Set one in Readwise Books › Settings, or in the Readwise Reader plugin."),
+    no_token = _("No Readwise access token. Set one in the Settings of the Readwise menu."),
     unauthorized = _("Readwise didn't accept the access token."),
     forbidden = _("This Readwise account doesn't have Readwise Books."),
     network_error = _("Couldn't reach Readwise. Check Wi-Fi and try again."),
@@ -232,6 +242,10 @@ local function summary(stats)
         table.insert(lines, T(_("Sent %1 reading sessions for %2 books."), stats.sessions, stats.books))
     else
         table.insert(lines, _("No new reading sessions to send."))
+    end
+    if stats.highlights > 0 then table.insert(lines, T(_("Highlights sent: %1"), stats.highlights)) end
+    if stats.highlights_left then
+        table.insert(lines, _("Some highlights couldn't be sent. They're tried again at the next sync."))
     end
     if stats.matched > 0 then table.insert(lines, T(_("Matched %1 books to your library."), stats.matched)) end
     if #stats.added > 0 then
@@ -260,7 +274,7 @@ local function summary(stats)
     if #stats.unmatched > 0 then
         local titles = {}
         for i, b in ipairs(stats.unmatched) do if i <= 5 then table.insert(titles, b.title) end end
-        table.insert(lines, T(_("\n%1 books aren't in your Readwise Books library yet: %2\nAdd or match them in Readwise Books › Match books."),
+        table.insert(lines, T(_("\n%1 books aren't in your Readwise Books library yet: %2\nAdd or match them with Match books in the Readwise menu."),
             #stats.unmatched, table.concat(titles, ", ") .. (#stats.unmatched > 5 and "…" or "")))
     end
     return table.concat(lines, "\n")
@@ -293,6 +307,34 @@ function ReadwiseBooks:askHistory(on_done)
     })
 end
 
+--- Ask once whether highlights should be sent, when there are any.
+-- @return true if it's asking (on_done is called after the answer)
+function ReadwiseBooks:askHighlights(on_done)
+    if state():readSetting("send_highlights") ~= nil then return false end
+    local sync, db = self:newSync()
+    if db then db:close() end
+    local highlights, books = 0, 0
+    for _i, b in ipairs(sync.local_books) do
+        local n = #sync:pendingHighlights(b)
+        highlights, books = highlights + n, books + (n > 0 and 1 or 0)
+    end
+    if highlights == 0 then return false end
+    local function answer(value)
+        state():saveSetting("send_highlights", value)
+        state():flush()
+        on_done()
+    end
+    UIManager:show(ConfirmBox:new{
+        text = T(_("Send the highlights and notes in your EPUBs to Readwise?\n\nHighlights to send now: %1 (in %2 books)\n\nFrom now on, new ones are sent automatically with your reading. You can change this in the Settings of the Readwise menu."), highlights, books),
+        ok_text = _("Send"),
+        cancel_text = _("Don't send"),
+        dismissable = false,
+        ok_callback = function() answer(true) end,
+        cancel_callback = function() answer(false) end,
+    })
+    return true
+end
+
 --- Ask once whether EPUBs should be uploaded, when there are any to upload.
 -- @return true if it's asking (on_done is called after the answer)
 function ReadwiseBooks:askUpload(on_done)
@@ -313,10 +355,10 @@ function ReadwiseBooks:showUploadQuestion(books, on_done)
     -- uploading at Sync now may have been agreed to before
     local agreed = state():readSetting("upload_epubs") == true
     if agreed then
-        text = T(_("Upload EPUBs automatically while you read them?\n\n%1\n\nUntil now, this happened only with Sync now. The whole file is sent to your Readwise account, in the background and when Wi-Fi is on, for each EPUB you're reading that isn't copy-protected. You can change this in Readwise Books › Settings."), titles)
+        text = T(_("Upload EPUBs automatically while you read them?\n\n%1\n\nUntil now, this happened only with Sync now. The whole file is sent to your Readwise account, in the background and when Wi-Fi is on, for each EPUB you're reading that isn't copy-protected. You can change this in the Settings of the Readwise menu."), titles)
         cancel_text = _("Only with Sync now")
     else
-        text = T(_("Upload the EPUBs you're reading to your Readwise account?\n\n%1\n\nThe whole file is sent, and the book then appears in Readwise Reader and Readwise Books. From now on, this happens automatically for each EPUB you're reading that isn't copy-protected, when Wi-Fi is on. You can change this in Readwise Books › Settings."), titles)
+        text = T(_("Upload the EPUBs you're reading to your Readwise account?\n\n%1\n\nThe whole file is sent, and the book then appears in Readwise Reader and Readwise Books. From now on, this happens automatically for each EPUB you're reading that isn't copy-protected, when Wi-Fi is on. You can change this in the Settings of the Readwise menu."), titles)
         cancel_text = _("Don't upload")
     end
     local function answer(value)
@@ -335,33 +377,50 @@ function ReadwiseBooks:showUploadQuestion(books, on_done)
     })
 end
 
+--- Ask what has to be asked before a sync (each only once), then call on_ready.
+function ReadwiseBooks:prepareSync(on_ready)
+    self:flushStats()
+    local function again() self:prepareSync(on_ready) end
+    if state():readSetting("since") == nil then return self:askHistory(again) end
+    if self:askHighlights(again) or self:askUpload(again) then return end
+    on_ready()
+end
+
+--- The sync itself, online and in Trapper:wrap.
+-- @return the summary's text, or nil, an error text and "aborted" if you stopped it
+function ReadwiseBooks:runSync()
+    if not self:token() then return nil, ERRORS.no_token end
+    self.syncing = true
+    local db
+    local ok, stats, err = pcall(function()
+        local sync
+        sync, db = self:newSync(true)
+        return sync:run(function(text, how)
+            -- "update"/"busy": redraw the message in place; "busy" also skips looking for taps
+            return Trapper:info(text, how ~= nil, how == "busy")
+        end)
+    end)
+    self.syncing = nil
+    if not ok then stats, err = nil, stats end
+    if db then db:close() end
+    Trapper:reset()
+    if stats then return summary(stats) end
+    return nil, errorText(err), err
+end
+
 function ReadwiseBooks:syncNow()
     if not self:token() then
         UIManager:show(InfoMessage:new{ text = ERRORS.no_token })
         return
     end
-    self:flushStats()
-    if state():readSetting("since") == nil then
-        return self:askHistory(function() self:syncNow() end)
-    end
-    if self:askUpload(function() self:syncNow() end) then return end
-    NetworkMgr:runWhenOnline(function()
-        Trapper:wrap(function()
-            local sync, db = self:newSync(true)
-            self.syncing = true
-            local ok, stats, err = pcall(sync.run, sync, function(text, how)
-                -- "update"/"busy": redraw the message in place; "busy" also skips looking for taps
-                return Trapper:info(text, how ~= nil, how == "busy")
+    self:prepareSync(function()
+        NetworkMgr:runWhenOnline(function()
+            Trapper:wrap(function()
+                local text, err_text, err = self:runSync()
+                if text or err ~= "aborted" then
+                    UIManager:show(InfoMessage:new{ text = text or err_text })
+                end
             end)
-            self.syncing = nil
-            if not ok then stats, err = nil, stats end
-            if db then db:close() end
-            Trapper:reset()
-            if stats then
-                UIManager:show(InfoMessage:new{ text = summary(stats) })
-            elseif err ~= "aborted" then
-                UIManager:show(InfoMessage:new{ text = errorText(err) })
-            end
         end)
     end)
 end
@@ -384,7 +443,9 @@ function ReadwiseBooks:onCloseDocument()
         local sync, db = self:newSync()
         local ok, stats = pcall(sync.run, sync)
         if db then db:close() end
-        if ok and stats and stats.sessions > 0 then
+        if ok and stats and stats.highlights > 0 then
+            Notification:notify(T(_("Readwise: sent %1 reading sessions and %2 highlights"), stats.sessions, stats.highlights))
+        elseif ok and stats and stats.sessions > 0 then
             Notification:notify(T(_("Readwise Books: sent %1 reading sessions"), stats.sessions))
         elseif not ok then
             logger.warn("Readwise Books: sync after closing failed", stats)
@@ -581,6 +642,34 @@ function ReadwiseBooks:checkBook(when)
     if ok and remote and not self:isOnScreen(remote) then self:askPosition(file, remote, percent) end
 end
 
+--- The open book, when it has highlights that weren't sent yet.
+function ReadwiseBooks:openBookToHighlight()
+    local file = self:openFile()
+    if not file or util.getFileNameSuffix(file):lower() ~= "epub" or not autoSend()
+            or state():readSetting("send_highlights") ~= true then
+        return nil
+    end
+    local book = self:localBook(file, readerFolder() .. "/")
+    if book and #Sync:new{ state = state() }:pendingHighlights(book) > 0 then return book end
+    return nil
+end
+
+--- Send the open book's new highlights around sleep: only a few, and nothing that takes long.
+function ReadwiseBooks:sendOpenHighlights()
+    if self.syncing or not self:token() or not isOnline() then return end
+    local ok, err = pcall(function()
+        local book = self:openBookToHighlight()
+        if not book then return end
+        local _sent, send_err = Sync:new{
+            api = API:new(self:token(), true), state = state(),
+            busy = ReadwiseBooks.upload_job and ReadwiseBooks.upload_job.md5,
+            highlight_limit = 5, separate_highlights = exporterUsed(),
+        }:sendBookHighlights(book)
+        if send_err then logger.info("Readwise Books: highlights left for later:", send_err) end
+    end)
+    if not ok then logger.warn("Readwise Books: sending highlights failed", err) end
+end
+
 function ReadwiseBooks:askPosition(file, remote, percent)
     local function pct(v) return math.floor(v * 100 + 0.5) .. "%" end
     self.asking = true
@@ -617,13 +706,19 @@ function ReadwiseBooks:cancelWakeCheck()
     end
 end
 
+function ReadwiseBooks:worthChecking()
+    return self:openLink() ~= nil or self:openBookToHighlight() ~= nil
+end
+
 function ReadwiseBooks:checkWhenOnline(try)
     self:cancelWakeCheck()
     if not WAKE_WAITS[try] then return end
     self.wake_check = function()
         self.wake_check = nil
-        if not self:openLink() then return end
-        if isOnline() then self:checkBook("wake") else self:checkWhenOnline(try + 1) end
+        if not self:worthChecking() then return end
+        if not isOnline() then return self:checkWhenOnline(try + 1) end
+        self:checkBook("wake")
+        self:sendOpenHighlights()
     end
     UIManager:scheduleIn(WAKE_WAITS[try], self.wake_check)
 end
@@ -639,16 +734,17 @@ function ReadwiseBooks:onSuspend()
     self:cancelUploadCheck()
     -- the device may sleep any moment, so this can't be left for later
     if self:openLink() then self:checkBook("sleep") end
+    self:sendOpenHighlights()
 end
 
 function ReadwiseBooks:onResume()
     if self:openFile() then self:checkUploadLater(UPLOAD_FIRST_CHECK) end
-    if self:openLink() then self:checkWhenOnline(1) end
+    if self:worthChecking() then self:checkWhenOnline(1) end
 end
 
 function ReadwiseBooks:onNetworkConnected()
     -- also sent at startup and after "Sync now" turned Wi-Fi on
-    if self:openLink() and os.time() - (self.last_check or 0) > 20 then self:checkWhenOnline(1) end
+    if os.time() - (self.last_check or 0) > 20 and self:worthChecking() then self:checkWhenOnline(1) end
 end
 
 -- Match books ---------------------------------------------------------------
@@ -770,75 +866,89 @@ end
 
 -- Menu ------------------------------------------------------------------------
 
+--- Menu items for books, also used by the Readwise Reader plugin, which shows one menu for both.
+function ReadwiseBooks:menuParts()
+    return {
+        match = {
+            text = _("Match books"),
+            callback = function() self:showMatches() end,
+        },
+        last_sync = {
+            text_func = function()
+                local last = state():readSetting("last_sync")
+                return last and T(_("Books last synced: %1"), os.date("%Y-%m-%d %H:%M", last)) or _("Books not synced yet")
+            end,
+            enabled_func = function() return false end,
+        },
+        settings = {
+            {
+                text = _("Move books to Currently reading / Finished"),
+                checked_func = function() return state():readSetting("update_shelves") ~= false end,
+                callback = function()
+                    state():saveSetting("update_shelves", state():readSetting("update_shelves") == false)
+                    state():flush()
+                end,
+            },
+            {
+                text = _("Upload EPUBs I'm reading to Readwise"),
+                checked_func = function() return state():readSetting("upload_epubs") == true end,
+                callback = function()
+                    state():saveSetting("upload_epubs", state():readSetting("upload_epubs") ~= true)
+                    state():flush()
+                end,
+            },
+            {
+                text = _("Upload them automatically while I read (when Wi-Fi is on)"),
+                enabled_func = function() return state():readSetting("upload_epubs") == true end,
+                checked_func = function() return state():readSetting("upload_auto") == true end,
+                callback = function()
+                    state():saveSetting("upload_auto", state():readSetting("upload_auto") ~= true)
+                    state():flush()
+                end,
+            },
+            {
+                text = _("Send highlights and notes from EPUBs"),
+                checked_func = function() return state():readSetting("send_highlights") == true end,
+                callback = function()
+                    state():saveSetting("send_highlights", state():readSetting("send_highlights") ~= true)
+                    state():flush()
+                end,
+            },
+            {
+                text = _("Sync after closing a book and before sleep (when Wi-Fi is on)"),
+                checked_func = function() return state():readSetting("sync_on_close", true) end,
+                callback = function()
+                    state():saveSetting("sync_on_close", not state():readSetting("sync_on_close", true))
+                    state():flush()
+                end,
+            },
+            {
+                text_func = function()
+                    local _t, src = self:token()
+                    if src == "reader" then return _("Access token: from the Readwise Reader plugin") end
+                    if src == "own" then return _("Access token: set") end
+                    return _("Set access token")
+                end,
+                keep_menu_open = true,
+                callback = function(touchmenu_instance) self:editToken(touchmenu_instance) end,
+            },
+        },
+    }
+end
+
 function ReadwiseBooks:addToMainMenu(menu_items)
+    local reader = self.ui.readwise
+    if reader and reader.has_books_menu then return end -- it's in that plugin's menu
+    local parts = self:menuParts()
+    parts.match.separator = true
     menu_items.readwisebooks = {
         text = _("Readwise Books"),
         sorting_hint = "tools",
         sub_item_table = {
-            {
-                text = _("Sync now"),
-                callback = function() self:syncNow() end,
-            },
-            {
-                text = _("Match books"),
-                callback = function() self:showMatches() end,
-                separator = true,
-            },
-            {
-                text = _("Settings"),
-                sub_item_table = {
-                    {
-                        text = _("Move books to Currently reading / Finished"),
-                        checked_func = function() return state():readSetting("update_shelves") ~= false end,
-                        callback = function()
-                            state():saveSetting("update_shelves", state():readSetting("update_shelves") == false)
-                            state():flush()
-                        end,
-                    },
-                    {
-                        text = _("Upload EPUBs I'm reading to Readwise"),
-                        checked_func = function() return state():readSetting("upload_epubs") == true end,
-                        callback = function()
-                            state():saveSetting("upload_epubs", state():readSetting("upload_epubs") ~= true)
-                            state():flush()
-                        end,
-                    },
-                    {
-                        text = _("Upload them automatically while I read (when Wi-Fi is on)"),
-                        enabled_func = function() return state():readSetting("upload_epubs") == true end,
-                        checked_func = function() return state():readSetting("upload_auto") == true end,
-                        callback = function()
-                            state():saveSetting("upload_auto", state():readSetting("upload_auto") ~= true)
-                            state():flush()
-                        end,
-                    },
-                    {
-                        text = _("Sync after closing a book and before sleep (when Wi-Fi is on)"),
-                        checked_func = function() return state():readSetting("sync_on_close", true) end,
-                        callback = function()
-                            state():saveSetting("sync_on_close", not state():readSetting("sync_on_close", true))
-                            state():flush()
-                        end,
-                    },
-                    {
-                        text_func = function()
-                            local _t, src = self:token()
-                            if src == "reader" then return _("Access token: from the Readwise Reader plugin") end
-                            if src == "own" then return _("Access token: set") end
-                            return _("Set access token")
-                        end,
-                        keep_menu_open = true,
-                        callback = function(touchmenu_instance) self:editToken(touchmenu_instance) end,
-                    },
-                },
-            },
-            {
-                text_func = function()
-                    local last = state():readSetting("last_sync")
-                    return last and T(_("Last sync: %1"), os.date("%Y-%m-%d %H:%M", last)) or _("Not synced yet")
-                end,
-                enabled_func = function() return false end,
-            },
+            { text = _("Sync now"), callback = function() self:syncNow() end },
+            parts.match,
+            { text = _("Settings"), sub_item_table = parts.settings },
+            parts.last_sync,
         },
     }
 end
