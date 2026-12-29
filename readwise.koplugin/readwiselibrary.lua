@@ -25,6 +25,8 @@ function Library:load()
     if d.sync_on_close == nil then d.sync_on_close = true end
     if d.delete_when_archived == nil then d.delete_when_archived = true end
     if d.include_pdf_epub == nil then d.include_pdf_epub = true end
+    -- unfinished EPUBs from every location, also ones that aren't synced
+    if d.unfinished_epubs == nil then d.unfinished_epubs = false end
     -- newest N documents kept per location; 0 = all
     if d.max_per_location == nil then d.max_per_location = 100 end
     if d.images == nil then d.images = true end

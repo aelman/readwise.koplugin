@@ -71,6 +71,7 @@ function api:listDocuments(params, on_page)
     local out = {}
     for _, d in ipairs(server.docs) do
         if (not params.location or d.location == params.location) and (not params.id or d.id == params.id)
+                and (not params.category or d.category == params.category)
                 and (not params.updatedAfter or d.updated) then
             table.insert(out, d)
         end
@@ -100,6 +101,11 @@ function api:createV2Highlights(hls)
     return true, {}, 200
 end
 api.downloadFile = function() return true end
+function api:listFinishedUploads()
+    table.insert(server.calls, "finished")
+    if server.fail_books then return false, "http_error" end
+    return true, server.finished or {}
+end
 
 -- Tests -------------------------------------------------------------------
 local Sync = require("readwisesync")
@@ -567,6 +573,97 @@ do
     local st = own:syncAll()
     check(st and lib:getDoc("01OWN") and lib:getDoc("01OWN").file == nil, "own upload: listed, not downloaded")
     lib:removeDoc("01OWN")
+end
+
+-- unfinished EPUBs from any location
+do
+    local old = { locations = lib:get("locations"), max = lib:get("max_per_location"), download = api.downloadFile, docs = server.docs }
+    for id in pairs(lib:allDocs()) do lib:removeDoc(id) end
+    lib:setQueue({})
+    local fetched = {}
+    api.downloadFile = function(url, path) table.insert(fetched, url) local fh = io.open(path, "w") fh:write("x") fh:close() return true end
+    local function doc(id, location, progress, category)
+        return { id = "01EPUB" .. id, title = "Epub " .. id, location = location, category = category or "epub",
+            raw_source_url = id, reading_progress = progress, saved_at = "2027-01-01", parent_id = NULL }
+    end
+    local later, started, arch = doc("later", "later", 0), doc("started", "later", 0.4), doc("arch", "archive", 0)
+    server.docs = { later, doc("inbox", "new", NULL), started, arch, doc("paper", "later", 0, "pdf"),
+        doc("end", "later", 1), doc("shelf", "later", 0.6882) }
+    server.finished = { "EPUB: Shelf" }
+    lib:set("locations", {})
+    local used = {}
+    local function run(opts)
+        fetched = {}
+        opts = opts or {}
+        opts.is_used = function(path) return used[path] == true end
+        return Sync:new(lib, api, opts):syncAll()
+    end
+    run()
+    check(#fetched == 0, "unfinished epubs: off by default")
+    lib:set("unfinished_epubs", true)
+    local st = run()
+    check(table.concat(fetched, ",") == "later,inbox,started" and st.downloaded == 3 and st.removed == 0,
+        "unfinished epubs: unread and in progress, not archived, read to the end or on the Finished shelf")
+    check(lib:getDoc("01EPUBstarted").reading_progress == 0.4, "unfinished epubs: position kept for opening")
+    st = run()
+    check(#fetched == 0 and st.removed == 0 and Sync.fileExists(lib:getDoc("01EPUBlater").file), "unfinished epubs: once, and they stay")
+    later.reading_progress = 0.5
+    st = run()
+    check(st.removed == 0 and Sync.fileExists(lib:getDoc("01EPUBlater").file), "unfinished epubs: stay once started")
+    later.reading_progress = 1
+    st = run()
+    check(st.removed == 0 and Sync.fileExists(lib:getDoc("01EPUBlater").file), "unfinished epubs: stay once finished")
+    later.location, later.updated = "archive", true
+    st = run()
+    check(st.removed == 1 and #fetched == 0 and lib:getDoc("01EPUBlater") == nil, "unfinished epubs: removed when archived, not fetched again")
+    check(run({}) and Sync:new(lib, api):wantsAnyEpub(), "unfinished epubs: on")
+    lib:set("include_pdf_epub", false)
+    check(not Sync:new(lib, api):wantsAnyEpub(), "unfinished epubs: not when EPUBs are off")
+    lib:set("include_pdf_epub", true)
+    -- the limit, together with a synced location's own
+    lib:set("max_per_location", 1)
+    lib:set("locations", { later = true })
+    server.docs = { doc("a1", "later", 0, "article"), doc("e1", "later", 0), doc("e2", "new", 0) }
+    server.docs[1].html_content = "<p>x</p>"
+    server.calls = {}
+    run()
+    check(table.concat(fetched, ",") == "e1", "unfinished epubs: newest N")
+    st = run()
+    check(#fetched == 0 and Sync.fileExists(lib:getDoc("01EPUBe1").file) and (st.trimmed or 0) == 0, "unfinished epubs: not trimmed as an older document of its location")
+    server.calls = {}
+    run()
+    local asked = false
+    for _, c in ipairs(server.calls) do if c == "finished" then asked = true end end
+    check(not asked, "unfinished epubs: shelves not looked up when nothing is missing")
+    -- a finished one doesn't use up the limit; without the shelves it goes by position
+    lib:set("locations", {})
+    server.docs = { doc("shelf", "later", 0.6882), doc("nofile", "later", 0.3), doc("next", "new", 0.2) }
+    server.docs[2].raw_source_url = NULL
+    run()
+    check(table.concat(fetched, ",") == "next", "unfinished epubs: finished ones, and ones without a file, don't count towards the limit")
+    lib:set("max_per_location", 100)
+    server.fail_books = true
+    st = run()
+    check(st and table.concat(fetched, ",") == "shelf", "unfinished epubs: goes by position when the shelves can't be read")
+    server.fail_books, server.finished = nil, nil
+    lib:set("locations", { later = true })
+    server.docs = { doc("e2", "new", 0) }
+    -- this device's own file
+    lib:set("max_per_location", 100)
+    local own = TMP .. "/mine.epub"
+    local fh = io.open(own, "w") fh:write("x") fh:close()
+    run{ uploads = function() return { { title = "Epub e2", file = own } } end }
+    check(#fetched == 0, "unfinished epubs: not next to the original")
+    -- stopping, and trouble
+    server.docs = { doc("z", "new", 0) }
+    local none, err = Sync:new(lib, api):syncAll(function(text) return not text:find("Unfinished EPUBs: downloading", 1, true) end)
+    check(none == nil and err == "aborted", "unfinished epubs: can be stopped")
+    lib:set("unfinished_epubs", false)
+    st = run()
+    check(lib:getDoc("01EPUBinbox") == nil, "unfinished epubs: turned off, those from unsynced locations go")
+    for id in pairs(lib:allDocs()) do lib:removeDoc(id) end
+    lib:set("locations", old.locations) lib:set("max_per_location", old.max)
+    api.downloadFile, server.docs = old.download, old.docs
 end
 
 -- which page a Readwise position is on

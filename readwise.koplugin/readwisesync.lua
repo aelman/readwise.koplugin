@@ -20,8 +20,8 @@ Sync.LOCATION_NAMES = { new = "Inbox", later = "Later", shortlist = "Shortlist",
 -- @param api  readwiseapi instance
 -- @param opts { is_open = function(path) -> bool, delete_file = function(path),
 --   is_used = function(path) -> bool,
---   uploads = function() -> list of { title, file }: EPUBs the Readwise Books plugin uploaded
---     from this device (so they aren't downloaded again next to the original),
+--   uploads = function() -> list of { title, file }: EPUBs on this device that the Readwise Books
+--     plugin uploaded, or found in Readwise already (so they aren't downloaded again next to the original),
 --   set_cover = function(doc_path, data, ext, info) -> "set", file_size | "exists" | nil (nil = failed);
 --     data = nil draws a placeholder instead of the image;
 --     info = { title, site, author, replace = replace any existing cover (ours from 1.2/1.3),
@@ -182,6 +182,74 @@ end
 
 local function plainTitle(title)
     return (tostring(title or ""):lower():gsub("[^%w\128-\255]", ""))
+end
+
+--- Are unfinished EPUBs downloaded from every location?
+function Sync:wantsAnyEpub()
+    return self.lib:get("unfinished_epubs") == true and self.lib:get("include_pdf_epub") == true
+end
+
+--- Does this document stay on the device although its location isn't synced? (EPUBs, also once
+-- you've finished them, until they're archived.)
+function Sync:staysAnywhere(entry)
+    return entry.category == "epub" and entry.location ~= "archive" and self:wantsAnyEpub()
+end
+
+--- Is this uploaded EPUB's book on the Finished or Did not finish shelf in Readwise Books? The
+-- file's own position can't tell when the book was finished elsewhere.
+function Sync:isFinishedBook(entry)
+    if not self.finished_books then
+        local ok, titles = self.api:listFinishedUploads()
+        if not ok then logger.warn("Readwise: finished books unknown, going by position", titles) end
+        self.finished_books = {}
+        for _, title in ipairs(ok and titles or {}) do self.finished_books[plainTitle(title)] = true end
+        self.finished_books[""] = nil
+    end
+    return self.finished_books[plainTitle(entry.title)] == true
+end
+
+--- Download the EPUBs you haven't finished, wherever they are in Readwise except the archive:
+-- the newest N, as for a location.
+-- @return true and { [id] = true } of those EPUBs, or nil and an error
+function Sync:downloadUnfinishedEpubs(stats, progress)
+    local keep = {}
+    if not self:wantsAnyEpub() then return true, keep end
+    if progress("Fetching unfinished EPUBs…") == false then return nil, "aborted" end
+    local cap, listed, count = self:getCap(), 0, 0
+    local ok, err = self.api:listDocuments({ category = "epub", withRawSourceUrl = true, limit = 50 }, function(results)
+        for _, doc in ipairs(results) do
+            local progress_there = type(doc.reading_progress) == "number" and doc.reading_progress or 0
+            if type(doc.parent_id) ~= "string" and doc.location ~= "archive" and progress_there < 0.99 then
+                if cap and listed >= cap then return "stop" end
+                local entry = self.lib:upsertFromApi(doc)
+                local missing = not fileExists(entry.file) and not self:isOwnUpload(entry)
+                -- Readwise has no file for some; the shelves are only looked up when there's
+                -- something to download
+                local wanted = not missing
+                    or type(doc.raw_source_url) == "string" and not self:isFinishedBook(entry)
+                if wanted then
+                    listed = listed + 1
+                    keep[doc.id] = true
+                end
+                if missing and wanted then
+                    count = count + 1
+                    if progress(string.format("Unfinished EPUBs: downloading %d\n%s", count, entry.title)) == false then
+                        return false
+                    end
+                    local path, werr = self:writeDocument(entry, doc)
+                    if path then
+                        stats.downloaded = stats.downloaded + 1
+                    elseif werr ~= "skipped" and werr ~= "no_content" then
+                        stats.failed = stats.failed + 1
+                        logger.warn("Readwise: could not save", entry.id, werr)
+                    end
+                end
+            end
+        end
+        self.lib:flush()
+    end)
+    if not ok then return nil, err end
+    return true, keep
 end
 
 --- Is this an EPUB that was uploaded from this device, with the original still here?
@@ -506,6 +574,10 @@ function Sync:syncAll(progress)
     stats.covers = 0
     local last_sync = self.lib:get("last_sync")
 
+    -- 0. Unfinished EPUBs from any location
+    local got, unfinished = self:downloadUnfinishedEpubs(stats, progress)
+    if not got then return nil, unfinished end
+
     -- 1. Download new/updated documents for each wanted location
     for _, location in ipairs(Sync.LOCATIONS) do
         if self:isWanted(location) then
@@ -515,6 +587,7 @@ function Sync:syncAll(progress)
             local cap = self:getCap()
             local listed = 0
             local keep = {}
+            for id in pairs(unfinished) do keep[id] = true end
             local ok, err = self.api:listDocuments({
                 location = location,
                 -- with a cap we always look at the newest N (cheap: 1-2 pages);
@@ -626,7 +699,8 @@ function Sync:syncAll(progress)
         end
     end
     for id, entry in pairs(self.lib:allDocs()) do
-        if entry.location and not self:isWanted(entry.location) and fileExists(entry.file)
+        if entry.location and not self:isWanted(entry.location) and not self:staysAnywhere(entry)
+                and fileExists(entry.file)
                 and self.lib:get("delete_when_archived") and not self.is_open(entry.file) then
             self:removeLocal(entry)
             stats.removed = stats.removed + 1

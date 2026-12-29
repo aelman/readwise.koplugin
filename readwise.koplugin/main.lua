@@ -117,7 +117,8 @@ function Readwise:getSync()
             local list = {}
             if require("libs/libkoreader-lfs").attributes(path, "mode") ~= "file" then return list end
             for _, up in pairs(require("luasettings"):open(path):readSetting("uploads") or {}) do
-                if up.state == "started" or up.state == "processing" or up.state == "done" then
+                if up.state == "started" or up.state == "processing" or up.state == "done"
+                        or up.state == "have" then
                     table.insert(list, up)
                 end
             end
@@ -505,6 +506,13 @@ function Readwise:addToMainMenu(menu_items)
                     },
                 },
                 toggle(_("Download PDFs and EPUBs"), "include_pdf_epub"),
+                {
+                    text = _("Download unfinished EPUBs from any location"),
+                    help_text = _("EPUBs in your Readwise account that you haven't started or are still reading are downloaded at every sync, also from locations that aren't synced, except the archive. They stay on this device until you archive them."),
+                    enabled_func = function() return self.lib:get("include_pdf_epub") == true end,
+                    checked_func = function() return self.lib:get("unfinished_epubs") == true end,
+                    callback = function() self.lib:set("unfinished_epubs", not self.lib:get("unfinished_epubs")) end,
+                },
                 toggle(_("Archive in Readwise when marked finished"), "archive_when_finished"),
                 toggle(_("Delete local copy when archived"), "delete_when_archived"),
                 toggle(_("Send progress and highlights on close"), "sync_on_close"),

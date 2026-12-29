@@ -75,6 +75,7 @@ These are under **Settings › Articles** when you have both plugins.
 
 - **Documents per location**: Newest 25 / 50 / 100 (default) / 200 / All. Each sync keeps the newest N documents of each location on the Kindle. Older copies you haven't opened or started are removed; anything you've opened in KOReader or have progress on in Readwise is kept. Older documents still appear in Browse (which lists up to the newest 200) and download when you tap them.
 - **Download PDFs and EPUBs**: on by default.
+- **Download unfinished EPUBs from any location**: off by default. When it's on, every sync that includes articles also downloads the EPUBs in your Readwise account that you haven't started or are still reading, including those you uploaded in Readwise Books, whichever location they're in and even if you don't sync that location. A book you've started opens at your position in Readwise. Left out are archived ones, ones read to the end, and ones whose book is on your Finished or Did not finish shelf in Readwise Books. The newest ones are downloaded, up to the number set under **Documents per location**. They stay on the device until you archive them, also after you finish them. A few uploads can't be downloaded this way, because Readwise provides no file for them.
 - **Archive in Readwise when marked finished**: on by default. When you mark a document "Finished" (at the end of the book, or from the book status screen), it's archived in Readwise.
 - **Delete local copy when archived**: on by default. Archived documents are removed from the Kindle on the next sync. The open document is never deleted.
 - **Send progress and highlights on close**: on by default. If Wi-Fi is already on, changes are sent when you close a document, and your position when the Kindle goes to sleep; otherwise they wait for the next sync, or until the Kindle wakes up with the document open and Wi-Fi on.
@@ -132,7 +133,7 @@ It also picks up your place from elsewhere: if you've read on in the Readwise Bo
 - A book that already has a file in Readwise Books isn't uploaded again. If the book is in your library without a file, the uploaded one is merged into it.
 - Each book is uploaded once. Readwise allows 10 uploads an hour; if there are more, the rest follow at a later sync.
 - With automatic uploading on, an EPUB is uploaded in the background while you read it, once you've read for about a minute, or right after you close it. A short message tells you when it's done. This needs Wi-Fi to be on already (the plugin doesn't turn it on), and it starts after your first **Sync now**. If an upload breaks off, it's tried again later.
-- The Readwise Reader plugin doesn't download an EPUB you uploaded from the same device while the original is still there. You can still tap it in Browse to download it.
+- The Readwise Reader plugin doesn't download an EPUB you uploaded from the same device, or one the plugin found in Readwise already when it was about to upload it, while the original is still there. You can still tap it in Browse to download it.
 
 Notes:
 

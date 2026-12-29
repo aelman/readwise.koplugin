@@ -164,6 +164,29 @@ function API:listDocuments(params, on_page)
     return true, all
 end
 
+--- Titles of the uploaded files whose book is on the Finished or Did not finish shelf in
+-- Readwise Books.
+-- @return ok, list_or_error
+function API:listFinishedUploads()
+    local titles = {}
+    for _, shelf in ipairs({ "finished", "did_not_finish" }) do
+        local url = "/books/api/v1/books" .. buildQuery({ status = shelf, include_fields = "editions", limit = 1000 })
+        local pages = 0
+        while url and pages < 20 do
+            local ok, res = self:request("GET", url, nil, "large")
+            if not ok then return false, res end
+            for _, book in ipairs(type(res.results) == "table" and res.results or {}) do
+                for _, e in ipairs(type(book.editions) == "table" and book.editions or {}) do
+                    if e.kind == "upload" and type(e.title) == "string" then table.insert(titles, e.title) end
+                end
+            end
+            url = type(res.next) == "string" and res.next ~= "" and res.next or nil
+            pages = pages + 1
+        end
+    end
+    return true, titles
+end
+
 --- Fetch a single document with its HTML content.
 function API:getDocument(id)
     local ok, list = self:listDocuments({ id = id, withHtmlContent = true, withRawSourceUrl = true })
