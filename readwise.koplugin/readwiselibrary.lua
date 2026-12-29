@@ -197,6 +197,20 @@ function Library:queueHighlight(id, key, text, note, datetime)
     self:flush()
 end
 
+--- Queue a link to be saved to Reader. `location` is nil for Reader's default.
+function Library:queueSave(url, location)
+    local queue = self.store.data.queue
+    for _, item in ipairs(queue) do
+        if item.op == "save" and item.url == url then
+            item.location = location or item.location
+            self:flush()
+            return
+        end
+    end
+    table.insert(queue, { op = "save", url = url, location = location })
+    self:flush()
+end
+
 function Library:queue() return self.store.data.queue end
 
 function Library:setQueue(q)

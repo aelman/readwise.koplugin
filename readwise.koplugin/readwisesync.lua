@@ -489,10 +489,54 @@ function Sync:flushQueue()
                 stop_err = err
                 table.insert(remaining, item)
             end
+        elseif item.op == "save" then
+            local result, err = self:saveLink(item.url, item.location)
+            if result then
+                sent = sent + 1
+            elseif err == "refused" then
+                logger.warn("Readwise: Reader didn't accept a link, dropped")
+            else
+                stop_err = err
+                table.insert(remaining, item)
+            end
         end
     end
     self.lib:setQueue(remaining)
     return sent, stop_err
+end
+
+--- Save a link to Reader and, with a location, move it there. Doing it again is harmless:
+-- Reader uses the document it already has.
+-- @param mode see API:request
+-- @return "added", "exists" (it was already in Reader) or "not_moved" (saved, but Reader
+--   refused the move); or nil + "refused" (trying again won't help) or another error
+function Sync:saveLink(url, location, mode)
+    -- a wrong token (401, 403) can be put right, so the link is worth keeping
+    local function isFinal(err, code)
+        return err == "http_error" and code and code >= 400 and code < 500
+            and code ~= 401 and code ~= 403 and code ~= 408 and code ~= 429
+    end
+    local ok, doc, code = self.api:saveUrl(url, mode)
+    if not ok then return nil, isFinal(doc, code) and "refused" or doc end
+    local result = code == 200 and "exists" or "added"
+    local entry = type(doc.id) == "string" and self.lib:getDoc(doc.id) or nil
+    -- saving a link again moves its document to Reader's default location: put it back if
+    -- it was in the shortlist
+    if not location and result == "exists" and entry and entry.location == "shortlist" then
+        location = "shortlist"
+    end
+    if not location then return result end
+    if type(doc.id) ~= "string" then return "not_moved" end
+    local moved, err, move_code = self.api:updateDocument(doc.id, { location = location }, mode)
+    if not moved then
+        if isFinal(err, move_code) then return "not_moved" end
+        return nil, err
+    end
+    if entry then
+        entry.location = location
+        self.lib:flush()
+    end
+    return result
 end
 
 --- Push one queued highlight. Returns true when sent (or permanently failed),

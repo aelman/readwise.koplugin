@@ -91,6 +91,12 @@ function api:updateDocument(id, fields)
     if id == "GONE" then return false, "http_error", 404 end
     return true, {}, 200
 end
+function api:saveUrl(url)
+    if server.fail_network then return false, "network_error" end
+    table.insert(server.calls, "save " .. url)
+    if server.save_code then return false, "http_error", server.save_code end
+    return true, { id = server.save_id or "NEW" }, server.save_exists and 200 or 201
+end
 function api:createReaderHighlight(parent_id, content, note)
     table.insert(server.calls, "v3hl " .. parent_id .. " [" .. content .. "] " .. tostring(note))
     if server.reject_v3_highlight then return false, "http_error", 400 end
@@ -745,6 +751,56 @@ do
     for id in pairs(lib:allDocs()) do lib:removeDoc(id) end
     lib:set("locations", old.locations) lib:set("max_per_location", old.max)
     api.downloadFile, server.docs = old.download, old.docs
+end
+
+-- links added from an article
+do
+    lib:setQueue({})
+    local s = Sync:new(lib, api)
+    local function calls() local c = table.concat(server.calls, "; ") server.calls = {} return c end
+    calls()
+    check(s:saveLink("https://a.example/1") == "added" and calls() == "save https://a.example/1", "link: added, not moved")
+    check(s:saveLink("https://a.example/1", "shortlist") == "added"
+        and calls() == "save https://a.example/1; update NEW shortlist nil", "link: saved, then moved to the shortlist")
+    server.save_exists = true
+    check(s:saveLink("https://a.example/1") == "exists", "link: already in Reader")
+    calls()
+    lib:upsertFromApi({ id = "SL", title = "x", category = "article", location = "shortlist", parent_id = NULL })
+    server.save_id = "SL"
+    check(s:saveLink("https://a.example/1") == "exists"
+        and calls() == "save https://a.example/1; update SL shortlist nil", "link: a shortlisted article stays there")
+    lib:getDoc("SL").location = "later"
+    check(s:saveLink("https://a.example/1") == "exists" and calls() == "save https://a.example/1", "link: others aren't moved")
+    lib:removeDoc("SL")
+    server.save_exists = nil
+    server.save_id = "GONE"
+    check(s:saveLink("https://a.example/1", "shortlist") == "not_moved", "link: saved but not moved")
+    server.save_id = nil
+    -- offline
+    server.fail_network = true
+    lib:queueSave("https://a.example/1") lib:queueSave("https://a.example/1", "shortlist")
+    lib:queueSave("https://a.example/1") lib:queueSave("https://a.example/2")
+    check(#lib:queue() == 2 and lib:queue()[1].location == "shortlist", "link: queued once, shortlist kept")
+    local n, err = s:flushQueue()
+    check(n == 0 and err == "network_error" and #lib:queue() == 2, "link: stays queued while offline")
+    server.fail_network = false
+    calls()
+    n = s:flushQueue()
+    check(n == 2 and #lib:queue() == 0 and calls()
+        == "save https://a.example/1; update NEW shortlist nil; save https://a.example/2", "link: queue sent")
+    -- refused
+    server.save_code = 400
+    lib:queueSave("https://a.example/3")
+    s:flushQueue()
+    check(#lib:queue() == 0, "link: one that Reader refuses is dropped")
+    for _, code in ipairs({ 401, 429, 500 }) do
+        server.save_code = code
+        lib:setQueue({}) lib:queueSave("https://a.example/3")
+        s:flushQueue()
+        check(#lib:queue() == 1, "link: kept after HTTP " .. code)
+    end
+    server.save_code = nil
+    lib:setQueue({})
 end
 
 -- which page a Readwise position is on

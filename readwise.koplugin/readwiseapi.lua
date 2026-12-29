@@ -209,6 +209,13 @@ function API:updateDocument(id, fields, mode)
     return self:request("PATCH", "/api/v3/update/" .. urlencode(id) .. "/", fields, mode)
 end
 
+--- Save a web page to Reader, which fetches it itself.
+-- The API has no "shortlist" here: move the document afterwards with updateDocument.
+-- @return ok, { id, url } or error, code (201: new, 200: it was already in Reader)
+function API:saveUrl(url, mode)
+    return self:request("POST", "/api/v3/save/", { url = url, saved_using = "koreader" }, mode)
+end
+
 --- Create a highlight attached to a Reader document.
 -- Readwise requires `content` to match the document text exactly.
 function API:createReaderHighlight(parent_id, content, note)

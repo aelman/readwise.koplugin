@@ -39,6 +39,10 @@ local Readwise = WidgetContainer:extend{
     has_books_menu = true, -- tells the Readwise Books plugin that its menu is part of this one
 }
 
+local function notify(text)
+    UIManager:show(Notification:new{ text = text })
+end
+
 --- Folders searched for readwise_token.txt and readwise_collections.txt: the Kindle's USB root, the koreader
 -- folder, and KOReader's home folder.
 local function tokenFileDirs()
@@ -107,6 +111,64 @@ function Readwise:init()
             category = "none", event = "ReadwiseBrowse", arg = loc,
             title = T(_("Readwise: browse %1"), NAMES[loc]), general = true,
         })
+    end
+    self:addLinkButtons()
+end
+
+--- "Add to Reader" and "Add to Reader Shortlist" in the menu KOReader shows when you tap a
+-- web link. The numbers put them next to each other, after Copy and Show QR code.
+function Readwise:addLinkButtons()
+    local link = self.ui.link -- only while reading
+    if not link or not link.addToExternalLinkDialog then return end
+    local function add(idx, text, location)
+        link:addToExternalLinkDialog(idx, function(this, link_url)
+            return {
+                text = text,
+                callback = function()
+                    UIManager:close(this.external_link_dialog)
+                    self:saveLink(link_url, location)
+                end,
+                show_in_dialog_func = function(url)
+                    return self:hasToken() and url:match("^[hH][tT][tT][pP][sS]?://") ~= nil
+                end,
+            }
+        end)
+    end
+    add("21_readwise", _("Add to Reader"))
+    add("22_readwise_shortlist", _("Add to Reader Shortlist"), "shortlist")
+end
+
+--- Save a tapped link now if we're online, otherwise (or if that fails) at the next sync.
+function Readwise:saveLink(url, location)
+    if not NetworkMgr:isOnline() then
+        self.lib:queueSave(url, location)
+        notify(_("Offline: the link will be added at the next sync"))
+        return
+    end
+    local busy = InfoMessage:new{ text = _("Adding to Reader…") }
+    UIManager:show(busy)
+    UIManager:forceRePaint()
+    local ran, result, err = pcall(function()
+        return self:getSync():saveLink(url, location, "quick")
+    end)
+    UIManager:close(busy)
+    if not ran then
+        logger.warn("Readwise: saving a link failed", result)
+        result, err = nil, "error"
+    end
+    if result == "not_moved" then
+        notify(_("Added to Reader, but not moved to Shortlist"))
+    elseif result and location then
+        notify(_("Added to Reader Shortlist"))
+    elseif result == "exists" then
+        notify(_("Already in Reader"))
+    elseif result then
+        notify(_("Added to Reader"))
+    elseif err == "refused" then
+        UIManager:show(InfoMessage:new{ text = T(_("Reader didn't accept this link:\n%1"), url) })
+    else
+        self.lib:queueSave(url, location)
+        notify(_("Couldn't add it now: will try again at the next sync"))
     end
 end
 
@@ -506,10 +568,6 @@ end
 function Readwise:refreshFileManager()
     local FileManager = require("apps/filemanager/filemanager")
     if FileManager.instance then FileManager.instance:onRefresh() end
-end
-
-local function notify(text)
-    UIManager:show(Notification:new{ text = text })
 end
 
 -- Menu --------------------------------------------------------------------

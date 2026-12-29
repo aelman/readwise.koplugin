@@ -7,6 +7,7 @@ A KOReader plugin that puts your [Readwise Reader](https://readwise.io/read) lib
 - **Syncs reading progress** both ways. The first time you open an article, it resumes where you left off in Reader. After that, if you've read on in Reader or on another device, it asks whether to go to that position, both when you open the article and when the Kindle wakes up with it open. When you close it or the Kindle goes to sleep, your Kindle position is sent back.
 - **Adds KOReader collections** for each location ("Readwise · Later") and each Readwise tag ("Readwise · #news"), and one for your PDFs and EPUBs ("Readwise · Books"), kept in the same order as Readwise.
 - **Sends highlights and notes** you make in KOReader to Readwise. They're attached to the Reader document when the text matches exactly; otherwise they go in as normal Readwise highlights.
+- **Adds links to Reader**: tap a web link in an article or book, then **Add to Reader** (saved to your default location in Reader) or **Add to Reader Shortlist**. A link that's already in Reader isn't added twice, but Reader moves it to that location again.
 
 Anything you do offline is queued and sent the next time you're online.
 
