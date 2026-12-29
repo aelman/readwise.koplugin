@@ -507,6 +507,87 @@ check(rc.coll["Readwise · Books"] ~= nil, "collections: Books back on")
 lib:set("tag_collections", false)
 Coll.update(lib, rc, L, N)
 check(rc.coll["Readwise · #news"] == nil and rc.coll["Readwise · Inbox"] ~= nil, "collections: tag collections off")
+-- your own, with a query
+do
+    local Q = require("readwisequery")
+    local doc = { tags = { "AI", "news", "Long Reads" }, location = "shortlist", category = "article", title = "Big Story",
+        author = "Jo Doe", source_url = "https://www.example.com/a", word_count = 900, reading_progress = 0.25 }
+    local function is(q, want)
+        local m, err = Q.parse(q)
+        check(m and m(doc) == want, "query: " .. q .. (err and " -> " .. err or ""))
+    end
+    is("tag:ai AND tag:news AND location:shortlist", true)
+    is("tag:ai and tag:tech", false)
+    is("tag:tech OR tag:news", true)
+    is("tag:news OR tag:tech AND location:inbox", true)
+    is("(tag:news OR tag:tech) AND location:inbox", false)
+    is('tag:"long reads" AND in:shortlist', true)
+    is("tag:\226\128\156long reads\226\128\157", true)
+    is("tag:long", false) is("tag__contains:long", true) is("tag__exact:ai", false)
+    is("tag__not:politics", true) is("tag__not:news", false) is("location__not:later", true)
+    is("type:article AND domain:example.com AND author:doe AND title:story", true)
+    is("words__lt:900", false) is("words__lte:900", true) is("progress__gt:20 AND progress__lt:30", true)
+    is("has:tags", true)
+    local bad = { "", "tag:", "news", "tag:a tag:b", "tag:a AND", "AND tag:a", "(tag:a", "tag:a)", 'tag:"a', "feed:true", "seen:false",
+        "location:feed", "words:many", "tag__gt:3", "saved__after:2026-01-01", "has:highlights", "tag:a OR OR tag:b", "()", "NOT tag:a" }
+    for _, q in ipairs(bad) do
+        local m, err = Q.parse(q)
+        check(m == nil and type(err) == "string", "query refused: " .. q .. " -> " .. tostring(err))
+    end
+    check(Q.build({ "tech", "long reads" }, "new") == 'tag:tech AND tag:"long reads" AND location:inbox' and Q.parse(Q.build({ "a:b(c" })),
+        "query: made from tags and location")
+
+    lib:set("tag_collections", true)
+    local news
+    for _, e in pairs(lib:allDocs()) do
+        for _, t in ipairs(e.tags or {}) do if t == "news" and e.file and Sync.fileExists(e.file) then news = e end end
+    end
+    local function save(name, q, old)
+        local c, err = Coll.checkCustom(name, q, N)
+        if c then Coll.setCustom(lib, c, old) end
+        return c, err
+    end
+    check(save(" My  News ", "tag:news AND location:" .. (news.location == "new" and "inbox" or news.location)), "custom: saved")
+    check(save("None", "tag:nothing"), "custom: without documents")
+    check(not save("later", "tag:news") and not save("Books", "tag:news") and not save("#x", "tag:news") and not save("", "tag:news")
+        and not save("X", "tag"), "custom: names and queries checked")
+    Coll.update(lib, rc, L, N)
+    check(rc.coll["Readwise · My News"] and rc.coll["Readwise · My News"][news.file] and rc.coll["Readwise · None"] == nil,
+        "custom: collection made, none when empty")
+    check(ord("Readwise · My News") == ord("Readwise · Books") + 1 and ord("Readwise · #news") > ord("Readwise · My News"), "custom: between books and tags")
+    check(Coll.update(lib, rc, L, N) == false, "custom: unchanged, no write")
+    check(Coll.count(lib, "tag:nothing") == 0 and Coll.count(lib, "tag:news") >= 1, "custom: counted")
+    local was = news.location
+    news.location = "archive"
+    Coll.update(lib, rc, L, N)
+    check(not (rc.coll["Readwise · My News"] or {})[news.file], "custom: leaves when moved elsewhere")
+    news.location = was
+    save("Fresh", "tag:news", "My News")
+    Coll.update(lib, rc, L, N)
+    check(rc.coll["Readwise · My News"] == nil and rc.coll["Readwise · Fresh"] and #lib:get("custom_collections") == 2, "custom: renamed")
+    lib:set("collections", false)
+    Coll.update(lib, rc, L, N)
+    check(rc.coll["Readwise · Fresh"] and not rc.coll["Readwise · #news"], "custom: also without the automatic ones")
+    lib:set("collections", true)
+
+    local file = TMP .. "/" .. Coll.FILENAME
+    local function import(text)
+        local fh = io.open(file, "wb") fh:write(text) fh:close()
+        return Coll.importFile(lib, { TMP .. "/nowhere", TMP }, N)
+    end
+    check(Coll.importFile(lib, { TMP .. "/nowhere" }, N) == nil, "custom file: none")
+    local n, _, err = import("A = tag:a\nB = tag:")
+    check(n == false and err:find("Line 2", 1, true) and #lib:get("custom_collections") == 2 and Sync.fileExists(file), "custom file: a mistake, nothing imported")
+    n = import("\239\187\191# mine\r\nfresh = tag:ai\r\n\r\nA = tag:a AND progress__gte:5\r\n")
+    local list = lib:get("custom_collections")
+    check(n == 2 and #list == 3 and list[1].query == "tag:ai" and list[3].query == "tag:a AND progress__gte:5", "custom file: added and replaced")
+    check(not Sync.fileExists(file) and Sync.fileExists(TMP .. "/readwise_collections.imported.txt"), "custom file: read once")
+    for _, c in ipairs(list) do Coll.removeCustom(lib, c.name) end
+    Coll.update(lib, rc, L, N)
+    check(#lib:get("custom_collections") == 0 and rc.coll["Readwise · fresh"] == nil, "custom: deleted")
+    lib:set("tag_collections", false)
+    Coll.update(lib, rc, L, N)
+end
 lib:set("collections", false)
 Coll.update(lib, rc, L, N)
 local left = 0

@@ -83,8 +83,30 @@ These are under **Settings › Articles** when you have both plugins.
 - **Images › Covers from Readwise**: on by default. Each article gets a KOReader cover made from its Readwise preview image, with the site name and title underneath (grayscale on e-ink screens), shown in the file browser and collections when you use a view with covers (top menu › file cabinet › Display mode). Articles without a usable preview image, and emails and newsletters (unless their images are on), get a placeholder instead: a block of gray (color on color screens) with the site's first letter, and the same title underneath. A placeholder is replaced if Readwise gets an image for the article later. A cover you chose yourself is never replaced, and if you remove a cover it isn't added again. PDFs and EPUBs keep their own covers.
 - **Images › Also in emails and newsletters**: off by default. Newsletter images often include trackers that tell the sender when you opened the email, so they're only downloaded (images and covers) if you turn this on.
 - **KOReader collections**: a collection for each location, for each tag, and for books (all your downloaded PDFs and EPUBs, in "Readwise · Books"), all on by default. Open them from the top menu › ☰ › **Collections**. They're updated after every sync and every archive or move. Collections you made yourself are never changed, and turning these options off removes the plugin's collections.
+- **KOReader collections › Custom collections**: your own collections, for example everything tagged both "tech" and "news" in your Shortlist. See [Custom collections](#custom-collections).
 - **Download folder**: defaults to `<home folder>/Readwise`.
 - **Re-download everything on next sync**: makes the next sync check every document again.
+
+### Custom collections
+
+Under **Settings › Articles › KOReader collections › Custom collections** (without the Books plugin, **Settings › KOReader collections**):
+
+- **New: choose tags and location**: tick the tags a document must have (all of them), choose a location if you like, and tap **Create collection**.
+- **New: type a query**: for anything else, in the syntax of Readwise's [filtered views](https://docs.readwise.io/reader/guides/filtering/syntax-guide).
+- Tap a collection in the list to change or delete it.
+
+Or write them on a computer: make a plain text file named `readwise_collections.txt` with one `name = query` per line, and copy it to the same place as the token file (see [Set up](#set-up)). It's read when KOReader starts or you open or close a document, and then renamed to `readwise_collections.imported.txt`. Collections with the same name are replaced; others stay. If there's a mistake in it, nothing is imported and you're told which line.
+
+```
+Tech news = tag:tech AND tag:news AND location:shortlist
+AI, no politics = (tag:ai OR tag:"machine learning") AND tag__not:politics
+```
+
+- Terms: `tag`, `location` or `in` (`inbox`, `later`, `shortlist`, `archive`), `type` or `category`, `title`, `author`, `domain`, `words`, `progress` (in percent) and `has:tags`.
+- Endings: `__not` for every term; `__contains` and `__exact` for text; `__gt`, `__lt`, `__gte` and `__lte` for `words` and `progress`.
+- `AND`, `OR` and parentheses. Without parentheses, `AND` goes before `OR`. Capitals in tags don't matter, except with `__exact`.
+- Other Readwise terms, such as dates, `feed`, `seen` or `highlights`, are refused with a message.
+- The plugin does the matching, because Readwise's API can't run queries or show your saved views. A collection holds only documents that are downloaded to the device, and appears once there's at least one. It's called "Readwise · " and your name, and is updated after every sync and every archive or move.
 
 ## Notes and limits
 
@@ -158,6 +180,7 @@ Notes:
 | `readwiseimages.lua` | Downloads article images and points the HTML at the local copies |
 | `readwiseupdate.lua` | Downloads, checks and installs a new release of both plugins (no UI code) |
 | `readwisecollections.lua` | Keeps the "Readwise · …" KOReader collections up to date |
+| `readwisequery.lua` | Reads the queries of custom collections and matches documents (no UI code) |
 
 Readwise Books plugin (`readwisebooks.koplugin/`):
 

@@ -29,6 +29,7 @@ local API = require("readwiseapi")
 local Library = require("readwiselibrary")
 local Sync = require("readwisesync")
 local Collections = require("readwisecollections")
+local Query = require("readwisequery")
 
 local NAMES = Sync.LOCATION_NAMES
 
@@ -38,7 +39,7 @@ local Readwise = WidgetContainer:extend{
     has_books_menu = true, -- tells the Readwise Books plugin that its menu is part of this one
 }
 
---- Folders searched for readwise_token.txt: the Kindle's USB root, the koreader
+--- Folders searched for readwise_token.txt and readwise_collections.txt: the Kindle's USB root, the koreader
 -- folder, and KOReader's home folder.
 local function tokenFileDirs()
     local dirs, seen = {}, {}
@@ -66,11 +67,30 @@ function Readwise:checkTokenFile()
     end
 end
 
+function Readwise:checkCollectionsFile()
+    local count, path, err = Collections.importFile(self.lib, tokenFileDirs(), NAMES)
+    if count then
+        self:updateCollections()
+        UIManager:show(InfoMessage:new{
+            text = T(_("Readwise collections imported from %1: %2"), Collections.FILENAME, count),
+            timeout = 5,
+        })
+    elseif count == false and not Readwise.warned_collections_file then
+        Readwise.warned_collections_file = true -- once per KOReader run
+        UIManager:show(InfoMessage:new{
+            text = T(_("The Readwise collections in %1 weren't imported.\n\n%2"), path, err),
+        })
+    end
+end
+
 function Readwise:init()
     self.lib = Library:load()
-    -- the plugin is created for every file manager/reader view; check the file each
-    -- time, it's just one small file read
-    UIManager:nextTick(function() self:checkTokenFile() end)
+    -- the plugin is created for every file manager/reader view; check the files each
+    -- time, it's just two small file reads
+    UIManager:nextTick(function()
+        self:checkTokenFile()
+        self:checkCollectionsFile()
+    end)
     self.ui.menu:registerToMainMenu(self)
     Dispatcher:registerAction("readwise_sync", {
         category = "none", event = "ReadwiseSync", title = _("Readwise: sync now"), general = true,
@@ -271,6 +291,178 @@ function Readwise:updateCollections()
     elseif res == nil then
         logger.info("Readwise: collections not updated:", err)
     end
+end
+
+--- Menu: your own collections.
+function Readwise:customCollectionItems()
+    local items = {
+        needs_refresh = true,
+        refresh_func = function() return self:customCollectionItems() end,
+        {
+            text = _("New: choose tags and location"),
+            sub_item_table_func = function() return self:newCollectionItems() end,
+        },
+        {
+            text = _("New: type a query"),
+            keep_menu_open = true,
+            separator = true,
+            callback = function(touchmenu)
+                self:editCollection(nil, "", "", function() self:refreshMenu(touchmenu) end)
+            end,
+        },
+    }
+    for __, c in ipairs(self.lib:get("custom_collections") or {}) do
+        table.insert(items, {
+            text = string.format("%s (%d)", c.name, Collections.count(self.lib, c.query)),
+            help_text = c.query,
+            keep_menu_open = true,
+            callback = function(touchmenu)
+                self:editCollection(c.name, c.name, c.query, function() self:refreshMenu(touchmenu) end)
+            end,
+        })
+    end
+    return items
+end
+
+--- Rebuild the menu page that's showing.
+function Readwise:refreshMenu(touchmenu)
+    if touchmenu and touchmenu.item_table and touchmenu.item_table.refresh_func then
+        touchmenu.item_table = touchmenu.item_table.refresh_func()
+        touchmenu:updateItems(1)
+    end
+end
+
+--- Menu: tick tags and choose a location for a new collection.
+function Readwise:newCollectionItems()
+    local chosen, location = {}, nil
+    local counts, tags = {}, {}
+    for __, entry in pairs(self.lib:allDocs()) do
+        for ___, tag in ipairs(entry.tags or {}) do
+            if not counts[tag] then table.insert(tags, tag) end
+            counts[tag] = (counts[tag] or 0) + 1
+        end
+    end
+    table.sort(tags, function(a, b)
+        if a:lower() ~= b:lower() then return a:lower() < b:lower() end
+        return a < b
+    end)
+    local function ticked()
+        local list = {}
+        for __, tag in ipairs(tags) do if chosen[tag] then table.insert(list, tag) end end
+        return list
+    end
+    local function locationItem(loc)
+        return {
+            text = loc and NAMES[loc] or _("Any"),
+            radio = true,
+            checked_func = function() return location == loc end,
+            callback = function() location = loc end,
+        }
+    end
+    local location_items = { locationItem(nil) }
+    for __, loc in ipairs(Sync.LOCATIONS) do table.insert(location_items, locationItem(loc)) end
+    local items = {
+        {
+            text = _("Create collection"),
+            enabled_func = function() return location ~= nil or next(chosen) ~= nil end,
+            keep_menu_open = true,
+            callback = function(touchmenu)
+                local list = ticked()
+                local name = table.concat(list, " + ")
+                if name == "" then
+                    name = T(_("My %1"), NAMES[location])
+                elseif location then
+                    name = name .. " (" .. NAMES[location] .. ")"
+                end
+                self:editCollection(nil, name, Query.build(list, location), function() touchmenu:backToUpperMenu() end)
+            end,
+        },
+        {
+            text_func = function() return T(_("Location: %1"), location and NAMES[location] or _("any")) end,
+            sub_item_table = location_items,
+            separator = true,
+        },
+    }
+    if #tags == 0 then
+        table.insert(items, { text = _("No tags yet: sync first"), enabled = false })
+    end
+    for __, tag in ipairs(tags) do
+        table.insert(items, {
+            text = string.format("%s (%d)", tag, counts[tag]),
+            checked_func = function() return chosen[tag] == true end,
+            callback = function() chosen[tag] = not chosen[tag] or nil end,
+        })
+    end
+    return items
+end
+
+--- Dialog for a collection's name and query.
+-- @param old_name the collection to change, nil for a new one
+-- @param on_done called after it's saved or deleted
+function Readwise:editCollection(old_name, name, query, on_done)
+    local MultiInputDialog = require("ui/widget/multiinputdialog")
+    local dialog
+    local function save()
+        local fields = dialog:getFields()
+        local custom, err = Collections.checkCustom(fields[1], fields[2], NAMES)
+        if not custom then
+            UIManager:show(InfoMessage:new{ text = err })
+            return
+        end
+        local function store()
+            Collections.setCustom(self.lib, custom, old_name)
+            self:updateCollections()
+            UIManager:close(dialog)
+            on_done()
+            local n = Collections.count(self.lib, custom.query)
+            UIManager:show(InfoMessage:new{
+                text = n > 0 and T(_("Saved. Documents in \"%1\": %2"), custom.name, n)
+                    or T(_("Saved. No document on this device matches yet; \"%1\" appears in KOReader's collections when one does."), custom.name),
+            })
+        end
+        for __, c in ipairs(self.lib:get("custom_collections") or {}) do
+            if c.name:lower() == custom.name:lower() and c.name ~= old_name then
+                UIManager:show(ConfirmBox:new{
+                    text = T(_("Replace the collection \"%1\"?"), c.name),
+                    ok_text = _("Replace"),
+                    ok_callback = store,
+                })
+                return
+            end
+        end
+        store()
+    end
+    local buttons = {{
+        { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
+        { text = _("Save"), callback = save },
+    }}
+    if old_name then
+        table.insert(buttons[1], 2, {
+            text = _("Delete"),
+            callback = function()
+                UIManager:show(ConfirmBox:new{
+                    text = T(_("Delete the collection \"%1\"? The documents stay."), old_name),
+                    ok_text = _("Delete"),
+                    ok_callback = function()
+                        Collections.removeCustom(self.lib, old_name)
+                        self:updateCollections()
+                        UIManager:close(dialog)
+                        on_done()
+                    end,
+                })
+            end,
+        })
+    end
+    dialog = MultiInputDialog:new{
+        title = old_name and _("Change collection") or _("New collection"),
+        fields = {
+            { description = _("Name"), text = name, hint = _("Tech news") },
+            { description = _("Query"), text = query, hint = "tag:tech AND tag:news AND location:shortlist" },
+        },
+        buttons = buttons,
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
 end
 
 --- Delete a document's local copy and its images.
@@ -502,6 +694,13 @@ function Readwise:addToMainMenu(menu_items)
                                 self.lib:set("book_collection", not self.lib:get("book_collection"))
                                 self:updateCollections()
                             end,
+                        },
+                        {
+                            text_func = function()
+                                local n = #(self.lib:get("custom_collections") or {})
+                                return n == 0 and _("Custom collections") or T(_("Custom collections: %1"), n)
+                            end,
+                            sub_item_table_func = function() return self:customCollectionItems() end,
                         },
                     },
                 },
