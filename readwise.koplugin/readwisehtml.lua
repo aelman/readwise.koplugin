@@ -40,10 +40,108 @@ local function clean(html, keep_images)
 end
 Html.clean = clean
 
+-- Font sizes -----------------------------------------------------------------
+-- Emails set their text in pixels. On an e-reader's sharp screen a pixel is tiny, and such
+-- text ignores KOReader's font size. So they're made relative to it.
+
+local BROWSER_SIZE = 16 -- px, for text without a size
+local HIDDEN_SIZE = 2   -- px; up to this it's a trick to hide text, which should stay hidden
+local VOID = { br = true, img = true, hr = true, input = true, meta = true, link = true, area = true,
+    base = true, col = true, source = true, wbr = true }
+
+--- A fixed size ("14px", "10.5pt") in pixels, or nil.
+local function toPixels(value)
+    local number, unit = value:lower():match("^%s*([%d%.]+)(p[xt])%f[^%w]")
+    number = tonumber(number)
+    return number and (unit == "pt" and number * 4 / 3 or number)
+end
+
+--- The size in a "font" shorthand ("bold 14px/20px Arial"), as it's written there.
+local function shorthandSize(value)
+    return value:lower():match("%f[%d%.][%d%.]+p[xt]%f[^%w]")
+end
+
+--- Call fn(property, value) for each declaration of a style attribute; it returns the
+-- declaration's replacement, or nil to keep it.
+local function mapStyle(style, fn)
+    return (style:gsub("([%w%-]+)%s*:%s*([^;]*)", function(prop, value) return fn(prop:lower(), value) end))
+end
+
+local function mapStyles(html, fn)
+    return (html:gsub("<%a[^>]*>", function(tag)
+        return (tag:gsub("(%s[sS][tT][yY][lL][eE]%s*=%s*)([\"'])(.-)%2", function(attr, quote, style)
+            return attr .. quote .. mapStyle(style, fn) .. quote
+        end))
+    end))
+end
+
+--- The size in pixels of most of the text.
+local function mainSize(html)
+    local stack, counts = { { size = BROWSER_SIZE } }, {}
+    for closing, name, attrs, text in html:gmatch("<(/?)(%a[%w:]*)([^>]*)>([^<]*)") do
+        name = name:lower()
+        if closing == "/" then
+            for i = #stack, 2, -1 do
+                if stack[i].name == name then
+                    for j = #stack, i, -1 do stack[j] = nil end
+                    break
+                end
+            end
+        elseif not VOID[name] and attrs:sub(-1) ~= "/" then
+            local size = stack[#stack].size
+            local _, style = attrs:match("%s[sS][tT][yY][lL][eE]%s*=%s*([\"'])(.-)%1")
+            if style then
+                mapStyle(style, function(prop, value)
+                    size = prop == "font-size" and toPixels(value)
+                        or prop == "font" and toPixels(shorthandSize(value) or "") or size
+                end)
+            end
+            table.insert(stack, { name = name, size = size })
+        end
+        local size = stack[#stack].size
+        if size > HIDDEN_SIZE then counts[size] = (counts[size] or 0) + #text:gsub("%s+", "") end
+    end
+    local best, most = BROWSER_SIZE, 0
+    for size, n in pairs(counts) do
+        if n > most or n == most and size > best then best, most = size, n end
+    end
+    return best
+end
+
+--- Make font sizes set in pixels or points relative to KOReader's font size: most of the text
+-- gets that size, and headings and small print keep their proportion to it, within reason.
+-- Line heights set that way are dropped, since lines would overlap. Only style attributes
+-- change, so highlights and positions stay valid.
+function Html.relativeSizes(html)
+    if not html:find("%d[pP][xXtT]") then return html end
+    local main = mainSize(html)
+    local function relative(value)
+        local px = toPixels(value)
+        if not px or px <= HIDDEN_SIZE then return nil end
+        local ratio = px / main
+        if ratio > 0.9 and ratio < 1.1 then ratio = 1 end
+        ratio = math.max(0.8, math.min(ratio, 2))
+        return (string.format("%.2f", ratio):gsub("%.?0+$", "")) .. "rem"
+    end
+    return mapStyles(html, function(prop, value)
+        if prop == "font-size" then
+            local size = relative(value)
+            return size and prop .. ":" .. size .. (value:find("!%s*important") and " !important" or "")
+        elseif prop == "font" then
+            local size = relative(shorthandSize(value) or "")
+            -- the size, and the line height after a slash
+            return size and prop .. ":" .. value:gsub("[%d%.]+[pP][xXtT]%s*/%s*[%d%.]+[%a%%]*", size, 1)
+                :gsub("%f[%d%.][%d%.]+[pP][xXtT]", size, 1)
+        elseif prop == "line-height" and toPixels(value) then
+            return ""
+        end
+    end)
+end
+
 --- Build the article page.
 -- @param images optional function(cleaned_html) -> html with local images; without it images are removed
 function Html.build(entry, html_content, images)
-    local content = clean(html_content, images ~= nil)
+    local content = Html.relativeSizes(clean(html_content, images ~= nil))
     if images then content = images(content) end
     local meta = {}
     if entry.author and entry.author ~= "" then table.insert(meta, escape(entry.author)) end

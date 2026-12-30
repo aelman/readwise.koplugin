@@ -320,7 +320,7 @@ stats = isync:syncAll()
 local pic = lib:getDoc("01IMGAAAAAAAAAAAAAAAAAAAA1")
 local pic_html = io.open(pic.file):read("*a")
 local base = lib:getDirectory()
-check(pic_html:find('src=".images/01IMGAAAAAAAAAAAAAAAAAAAA1/1.jpg"', 1, true) and io.open(base .. "/.images/01IMGAAAAAAAAAAAAAAAAAAAA1/1.jpg") ~= nil,
+check(pic_html:find('src=".images/01IMGAAAAAAAAAAAAAAAAAAAA1/1.jpg"', 1, true) and io.open(base .. "/Inbox/.images/01IMGAAAAAAAAAAAAAAAAAAAA1/1.jpg") ~= nil,
     "sync: article image saved and linked")
 local nl = lib:getDoc("01IMGAAAAAAAAAAAAAAAAAAAA2")
 check(not io.open(nl.file):read("*a"):find("<img") and #fetched == 1, "sync: email images not downloaded by default")
@@ -358,7 +358,7 @@ check(got["01OLDAAAAAAAAAAAAAAAAAAAA1"] and oldpic.images == 1
     "backfill: older started article fetched individually")
 lib:set("max_per_location", 50)
 isync:removeLocal(pic)
-check(io.open(base .. "/.images/01IMGAAAAAAAAAAAAAAAAAAAA1/1.jpg") == nil and pic.file == nil, "removeLocal deletes images too")
+check(io.open(base .. "/Inbox/.images/01IMGAAAAAAAAAAAAAAAAAAAA1/1.jpg") == nil and pic.file == nil, "removeLocal deletes images too")
 
 -- 10b. covers
 remote["https://img.com/cover.jpg"] = jpg(1200, 630)
@@ -751,6 +751,103 @@ do
     for id in pairs(lib:allDocs()) do lib:removeDoc(id) end
     lib:set("locations", old.locations) lib:set("max_per_location", old.max)
     api.downloadFile, server.docs = old.download, old.docs
+end
+
+-- text sizes in emails
+do
+    local Html = require("readwisehtml")
+    local rel = Html.relativeSizes
+    local body = string.rep("word ", 40)
+    local plain = '<p style="color:red">x 14px</p>'
+    check(rel(plain) == plain, "sizes: nothing to change")
+    local out = rel('<h1 style="font-size:28px;color:red">Hi</h1><p style="Font-Size: 14px !important; line-height:20px">' .. body
+        .. '</p><p style=\'font-size:10px\'>small</p>')
+    check(out == '<h1 style="font-size:2rem;color:red">Hi</h1><p style="font-size:1rem !important; ">' .. body
+        .. '</p><p style=\'font-size:0.8rem\'>small</p>', "sizes: main text is 1, the rest in proportion")
+    out = rel('<table style="font-size:18px"><tr><td>' .. body .. '<br><b style="font-size:27px">T</b>' .. body .. '</td></tr></table>')
+    check(out:find('table style="font-size:1rem"', 1, true) and out:find('b style="font-size:1.5rem"', 1, true), "sizes: main size is inherited")
+    out = rel('<p>' .. body .. '</p><p style="font-size:24px">x</p><p style="font-size:12pt">y</p>')
+    check(out:find("1.5rem", 1, true) and out:find("font-size:1rem", 1, true), "sizes: text without a size counts as 16px; points")
+    out = rel('<div style="font-size:1px;line-height:1px">hidden</div><p style="font-size:80px">big</p><p>' .. body .. '</p>')
+    check(out:find("font-size:1px", 1, true) and out:find("font-size:2rem", 1, true), "sizes: hidden text stays hidden, huge is capped")
+    out = rel('<p style="font:bold 14px/20px Arial,sans-serif;mso-line-height-rule:exactly;line-height:1.4">' .. body .. '</p>')
+    check(out:find('style="font:bold 1rem Arial,sans-serif;mso-line-height-rule:exactly;line-height:1.4"', 1, true), "sizes: font shorthand")
+    out = rel('<p style="font-family:&quot;Open Sans&quot;,Arial;font-size:15px;width:600px;padding:10px">' .. body .. '</p>')
+    check(out:find('style="font-family:&quot;Open Sans&quot;,Arial;font-size:1rem;width:600px;padding:10px"', 1, true), "sizes: other styles untouched")
+    check(rel(out) == out, "sizes: doing it again changes nothing")
+    check(rel("<p>costs 14px</p style=> <") == "<p>costs 14px</p style=> <", "sizes: broken HTML survives")
+    -- files from before
+    local s, open = nil, {}
+    s = Sync:new(lib, api, { is_open = function(p) return open[p] end })
+    local path = TMP .. "/old mail.html"
+    local function write(text) local f = io.open(path, "w") f:write(text) f:close() end
+    local function read() local f = io.open(path) local x = f:read("*a") f:close() return x end
+    write('<p style="font-size:14px">' .. body .. '</p>')
+    local e = lib:upsertFromApi({ id = "MAIL", title = "m", category = "email", location = "later", parent_id = NULL })
+    e.file = path open[path] = true
+    check(s:fixFontSizes() == 0 and read():find("14px", 1, true), "sizes: an open email waits")
+    open = {}
+    check(s:fixFontSizes() == 1 and read() == '<p style="font-size:1rem">' .. body .. '</p>', "sizes: older email changed")
+    check(e.relative_sizes and s:fixFontSizes() == 0, "sizes: once")
+    lib:removeDoc("MAIL")
+end
+
+-- a folder per location
+do
+    local old = { locations = lib:get("locations"), docs = server.docs }
+    lib:set("locations", { new = true, later = true, shortlist = true })
+    for id in pairs(lib:allDocs()) do lib:removeDoc(id) end
+    lib:setQueue({})
+    local root = TMP .. "/Readwise"
+    local function has(path) local f = io.open(path) if f then f:close() return true end return false end
+    local function put(path, text) local f = assert(io.open(path, "w")) f:write(text or "x") f:close() end
+    local function doc(id, location) return { id = id, title = id, category = "article", location = location,
+        html_content = "<p>" .. id .. "</p>", saved_at = "2026-01-01", parent_id = NULL } end
+    server.docs = { doc("F1", "new"), doc("F2", "shortlist") }
+    local moved, open = {}, {}
+    local s = Sync:new(lib, api, { files_moved = function(l) for _, m in ipairs(l) do table.insert(moved, m) end end,
+        is_open = function(p) return open[p] end })
+    local st = s:syncAll()
+    local f1, f2 = lib:getDoc("F1"), lib:getDoc("F2")
+    check(f1.file == root .. "/Inbox/F1 [F1].html" and has(f1.file), "folders: inbox document in Inbox")
+    check(f2.file == root .. "/Shortlist/F2 [F2].html" and has(f2.file) and st.sorted == 0, "folders: shortlist in Shortlist")
+    -- moved in Readwise: the file and its images follow
+    os.execute('mkdir -p "' .. root .. '/Inbox/.images/F1"') put(root .. "/Inbox/.images/F1/1.jpg")
+    server.docs[1].location, server.docs[1].updated = "later", true
+    st = s:syncAll()
+    check(st.sorted == 1 and st.downloaded == 0 and f1.file == root .. "/Later/F1 [F1].html" and has(f1.file)
+        and not has(root .. "/Inbox/F1 [F1].html"), "folders: a moved document's file follows")
+    check(has(root .. "/Later/.images/F1/1.jpg") and not has(root .. "/Inbox/.images/F1/1.jpg"), "folders: so do its images")
+    check(#moved == 1 and moved[1].from == root .. "/Inbox/F1 [F1].html" and moved[1].to == f1.file, "folders: move reported")
+    -- open: later
+    f1.location = "shortlist" open[f1.file] = true
+    check(s:sortIntoFolders() == 0 and f1.file:find("/Later/", 1, true), "folders: an open file stays")
+    open = {}
+    check(s:sortIntoFolders() == 1 and f1.file == root .. "/Shortlist/F1 [F1].html", "folders: and moves once closed")
+    -- from a version without folders
+    os.rename(f1.file, root .. "/F1 [F1].html") f1.file = root .. "/F1 [F1].html"
+    check(s:sortIntoFolders() == 1 and has(root .. "/Shortlist/F1 [F1].html"), "folders: older downloads are sorted")
+    -- trouble
+    f1.location = "later"
+    local bad = Sync:new(lib, api, { move_file = function() return false end })
+    check(bad:sortIntoFolders() == 0 and f1.file == root .. "/Shortlist/F1 [F1].html"
+        and has(root .. "/Shortlist/.images/F1/1.jpg"), "folders: failed move leaves everything in place")
+    put(root .. "/Later/F1 [F1].html", "other")
+    check(s:sortIntoFolders() == 0 and has(f1.file), "folders: never overwrites a file")
+    os.remove(root .. "/Later/F1 [F1].html")
+    check(s:sortIntoFolders(nil, function() return false end) == 0 and has(f1.file), "folders: can be stopped")
+    f1.location = nil
+    check(#s:misplaced() == 0, "folders: unknown location stays put")
+    f1.location = "later"
+    lib:set("directory", TMP .. "/Elsewhere")
+    check(#s:misplaced() == 0, "folders: files in an earlier download folder stay")
+    lib:set("directory", root)
+    s:sortIntoFolders()
+    s:removeLocal(f1)
+    check(f1.file == nil and not has(root .. "/Later/F1 [F1].html") and not has(root .. "/Later/.images/F1/1.jpg"),
+        "folders: removing deletes file and images there")
+    for id in pairs(lib:allDocs()) do lib:removeDoc(id) end
+    lib:set("locations", old.locations) server.docs = old.docs
 end
 
 -- links added from an article

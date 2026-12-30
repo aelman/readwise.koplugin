@@ -25,7 +25,9 @@ Sync.LOCATION_NAMES = { new = "Inbox", later = "Later", shortlist = "Shortlist",
 --   set_cover = function(doc_path, data, ext, info) -> "set", file_size | "exists" | nil (nil = failed);
 --     data = nil draws a placeholder instead of the image;
 --     info = { title, site, author, replace = replace any existing cover (ours from 1.2/1.3),
---              ours_size = replace an existing cover only if it has this size (the one we wrote) } }
+--              ours_size = replace an existing cover only if it has this size (the one we wrote) },
+--   move_file = function(from, to) -> true if the file was moved with KOReader's data for it,
+--   files_moved = function(list of { from, to }) } called after a batch of moves
 function Sync:new(lib, api, opts)
     opts = opts or {}
     return setmetatable({
@@ -37,6 +39,8 @@ function Sync:new(lib, api, opts)
         delete_file = opts.delete_file or function(path) os.remove(path) end,
         set_cover = opts.set_cover,
         uploads = opts.uploads or function() return {} end,
+        move_file = opts.move_file or os.rename,
+        files_moved = opts.files_moved or function() end,
     }, self)
 end
 
@@ -77,6 +81,85 @@ local function toIso(datetime)
     return os.date("!%Y-%m-%dT%H:%M:%SZ", t)
 end
 Sync.toIso = toIso
+
+-- Folders: one per location in the download folder ---------------------------
+
+local function dirName(path) return path:match("^(.*)/[^/]*$") end
+
+--- The folder for a location's documents.
+function Sync:folderFor(location)
+    local name = Sync.LOCATION_NAMES[location]
+    local dir = self.lib:getDirectory()
+    return name and dir .. "/" .. name or dir
+end
+
+--- Is this document's file in another folder than its location's? Files outside the download
+-- folder (it was changed later) stay where they are, and so does the open one for now.
+function Sync:isMisplaced(entry)
+    local file = entry.file
+    if not file or not Sync.LOCATION_NAMES[entry.location] then return false end
+    local root = self.lib:getDirectory() .. "/"
+    return file:sub(1, #root) == root and dirName(file) ~= self:folderFor(entry.location)
+        and not self.is_open(file) and fileExists(file)
+end
+
+--- Documents whose file belongs in another folder.
+function Sync:misplaced()
+    local list = {}
+    for _, entry in pairs(self.lib:allDocs()) do
+        if self:isMisplaced(entry) then table.insert(list, entry) end
+    end
+    return list
+end
+
+--- Move one document's file, and its images, which it refers to by relative path.
+-- @return the new path, or nil if it stays where it is
+function Sync:moveToFolder(entry)
+    local from = entry.file
+    local old_dir, new_dir = dirName(from), self:folderFor(entry.location)
+    local to = new_dir .. "/" .. from:match("[^/]*$")
+    if not mkdirp(new_dir) or lfs.attributes(to, "mode") then return nil end
+    local old_images, new_images = Images.dirFor(old_dir, entry.id), Images.dirFor(new_dir, entry.id)
+    local has_images = lfs.attributes(old_images, "mode") == "directory"
+    if has_images then
+        mkdirp(new_dir .. "/" .. Images.FOLDER)
+        Images.remove(new_dir, entry.id) -- left over from an earlier copy
+        if not os.rename(old_images, new_images) then return nil end
+    end
+    if not self.move_file(from, to) then
+        if has_images then os.rename(new_images, old_images) end
+        logger.warn("Readwise: could not move", from)
+        return nil
+    end
+    entry.file = to
+    return to
+end
+
+--- Move files to the folder of their location.
+-- @param list documents, by default all that are misplaced
+-- @param progress function(text) -> return false to stop; the rest is moved next time
+-- @return number of files moved
+function Sync:sortIntoFolders(list, progress)
+    local moved = {}
+    list = list or self:misplaced()
+    for i, entry in ipairs(list) do
+        if progress and i % 10 == 1
+                and progress(string.format("Sorting into folders: %d of %d", i, #list)) == false then
+            break
+        end
+        if self:isMisplaced(entry) then
+            local from = entry.file
+            local to = self:moveToFolder(entry)
+            if to then table.insert(moved, { from = from, to = to }) end
+        end
+    end
+    if #moved > 0 then
+        self.lib:flush()
+        self.files_moved(moved)
+        lfs.rmdir(self.lib:getDirectory() .. "/" .. Images.FOLDER) -- (only goes if it's empty)
+    end
+    return #moved
+end
 
 function Sync:isWanted(location)
     return location and self.lib:get("locations")[location] == true
@@ -267,8 +350,10 @@ end
 
 --- Delete a document's local file and images.
 function Sync:removeLocal(entry)
-    if entry.file then self.delete_file(entry.file) end
-    Images.remove(self.lib:getDirectory(), entry.id)
+    if entry.file then
+        self.delete_file(entry.file)
+        Images.remove(dirName(entry.file), entry.id)
+    end
     entry.file = nil
     entry.images = nil
     -- the cover lives with KOReader's data for the file, which is deleted with it
@@ -286,7 +371,9 @@ end
 --- Save one document's file.
 -- @param opts { image_deadline = os.time() after which no more images are fetched }
 function Sync:writeDocument(entry, api_doc, opts)
-    local dir = self.lib:getDirectory()
+    -- rewriting an existing article (e.g. to add images): keep its file name and folder
+    local existing = fileExists(entry.file) and entry.file:match("%.html$") and entry.file or nil
+    local dir = existing and dirName(existing) or self:folderFor(entry.location)
     local ok, err = mkdirp(dir)
     if not ok then return nil, "mkdir failed: " .. tostring(err) end
 
@@ -306,8 +393,7 @@ function Sync:writeDocument(entry, api_doc, opts)
     if type(html) ~= "string" or html == "" then
         return nil, "no_content"
     end
-    -- rewriting an existing article (e.g. to add images): keep its file name
-    local path = (fileExists(entry.file) and entry.file:match("%.html$")) and entry.file or (dir .. "/" .. base .. ".html")
+    local path = existing or (dir .. "/" .. base .. ".html")
     local images
     local want = self:wantImages(entry)
     if want then
@@ -332,8 +418,34 @@ function Sync:writeDocument(entry, api_doc, opts)
     end
     if not writeFile(path, Html.build(entry, html, images)) then return nil, "cannot write " .. path end
     entry.file = path
+    entry.relative_sizes = true
     entry.images = want and 1 or 0
     return path
+end
+
+--- Emails downloaded before 1.15.0 have text in tiny fixed sizes: change those in the files.
+-- Articles don't have them, Reader leaves their styles out.
+-- @return number of files changed
+function Sync:fixFontSizes()
+    local n = 0
+    for _, entry in pairs(self.lib:allDocs()) do
+        if not entry.relative_sizes and entry.category ~= "article" and entry.file
+                and entry.file:match("%.html$") and fileExists(entry.file) and not self.is_open(entry.file) then
+            local fh = io.open(entry.file, "rb")
+            local html = fh and fh:read("*a")
+            if fh then fh:close() end
+            local fixed = html and Html.relativeSizes(html)
+            local ok = fixed ~= nil
+            if fixed and fixed ~= html then
+                local tmp = entry.file .. ".tmp"
+                ok = writeFile(tmp, fixed) and os.rename(tmp, entry.file)
+                if ok then n = n + 1 else os.remove(tmp) end
+            end
+            entry.relative_sizes = ok and true or nil
+        end
+    end
+    if n > 0 then logger.info("Readwise: font sizes changed in", n, "files") end
+    return n
 end
 
 --- Download one document by id (fetching content from the API).
@@ -623,6 +735,7 @@ function Sync:syncAll(progress)
     if not got then return nil, unfinished end
 
     -- 1. Download new/updated documents for each wanted location
+    local keeps = {}
     for _, location in ipairs(Sync.LOCATIONS) do
         if self:isWanted(location) then
             local name = Sync.LOCATION_NAMES[location]
@@ -681,10 +794,12 @@ function Sync:syncAll(progress)
                 if cap and listed >= cap then return "stop" end
             end)
             if not ok then return nil, err end
-            if cap then
-                stats.trimmed = (stats.trimmed or 0) + self:trimLocation(location, keep)
-            end
+            if cap then keeps[location] = keep end
         end
+    end
+    -- only now, when documents that moved to another of these locations are known to be there
+    for location, keep in pairs(keeps) do
+        stats.trimmed = (stats.trimmed or 0) + self:trimLocation(location, keep)
     end
 
     -- 1b. Articles kept on the device but not in the lists above (older ones you've
@@ -756,6 +871,12 @@ function Sync:syncAll(progress)
     end
 
     self.lib:set("last_sync", started)
+
+    self:fixFontSizes()
+    self.lib:flush()
+
+    -- 3. A folder for each location: move what's in another one
+    stats.sorted = self:sortIntoFolders(nil, progress)
     return stats
 end
 

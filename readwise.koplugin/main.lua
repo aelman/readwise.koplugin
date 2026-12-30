@@ -94,6 +94,8 @@ function Readwise:init()
     UIManager:nextTick(function()
         self:checkTokenFile()
         self:checkCollectionsFile()
+        local ok, err = pcall(self.sortFewIntoFolders, self)
+        if not ok then logger.warn("Readwise: sorting into folders failed", err) end
     end)
     self.ui.menu:registerToMainMenu(self)
     Dispatcher:registerAction("readwise_sync", {
@@ -194,6 +196,8 @@ function Readwise:getSync()
         set_cover = function(path, data, ext, info)
             return self:setCover(path, data, ext, info)
         end,
+        move_file = function(from, to) return self:moveFile(from, to) end,
+        files_moved = function(moved) self:filesMoved(moved) end,
         uploads = function()
             local path = require("datastorage"):getSettingsDir() .. "/readwisebooks.lua"
             local list = {}
@@ -207,6 +211,57 @@ function Readwise:getSync()
             return list
         end,
     })
+end
+
+--- Move a downloaded file together with KOReader's data for it (position, highlights, cover).
+-- @return true if it was moved
+function Readwise:moveFile(from, to)
+    local DocSettings = require("docsettings")
+    if not DocSettings.updateLocation then return false end -- an old KOReader: files stay put
+    local canonical = require("ffi/util").realpath(from) or from
+    if not os.rename(from, to) then return false end
+    local ok, err = pcall(DocSettings.updateLocation, from, to)
+    if not ok then
+        logger.warn("Readwise: moving the reading data failed", err)
+        os.rename(to, from)
+        return false
+    end
+    -- history and collections go by the real path, which can't be looked up any more later
+    Readwise.real_paths = Readwise.real_paths or {}
+    Readwise.real_paths[from] = canonical
+    return true
+end
+
+--- Tell KOReader's history and collections about moved files, one write per folder.
+function Readwise:filesMoved(moved)
+    local realpath = require("ffi/util").realpath
+    local by_folder = {}
+    for __, m in ipairs(moved) do
+        local folder = m.to:match("^(.*)/")
+        folder = realpath(folder) or folder
+        by_folder[folder] = by_folder[folder] or {}
+        by_folder[folder][(Readwise.real_paths or {})[m.from] or m.from] = true
+    end
+    Readwise.real_paths = nil
+    for folder, files in pairs(by_folder) do
+        for __, name in ipairs({ "readhistory", "readcollection" }) do
+            local ok, err = pcall(function() require(name):updateItems(files, folder) end)
+            if not ok then logger.warn("Readwise: moved files not updated in", name, err) end
+        end
+    end
+end
+
+--- Move files whose location changed since they were saved, such as a document that was
+-- archived while it was open. Many at once (after updating from a version without folders)
+-- wait for the next sync, which shows progress.
+function Readwise:sortFewIntoFolders()
+    local sync = self:getSync()
+    local list = sync:misplaced()
+    if #list == 0 or #list > 10 then return end
+    if sync:sortIntoFolders(list) > 0 then
+        self:updateCollections()
+        self:refreshFileManager()
+    end
 end
 
 --- Draw a book-like cover: the image on top (cropped to fill), then the site name and
@@ -912,6 +967,7 @@ function Readwise:runSync()
     if (stats.trimmed or 0) > 0 then
         table.insert(lines, T(_("Older unread copies removed: %1"), stats.trimmed))
     end
+    if (stats.sorted or 0) > 0 then table.insert(lines, T(_("Moved to their location's folder: %1"), stats.sorted)) end
     if stats.failed > 0 then table.insert(lines, T(_("Failed: %1"), stats.failed)) end
     local queued = #self.lib:queue()
     if queued > 0 then table.insert(lines, T(_("Still queued: %1"), queued)) end
@@ -1188,6 +1244,7 @@ function Readwise:moveEntry(entry, location)
         self:getSync():removeLocal(entry)
     end
     self.lib:flush()
+    if self:getSync():sortIntoFolders({ entry }) > 0 then self:refreshFileManager() end
     self:updateCollections()
     notify(T(_("Moved to %1"), NAMES[location]))
     self:flushIfOnline(false)
