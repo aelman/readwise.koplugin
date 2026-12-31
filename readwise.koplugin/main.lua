@@ -1620,6 +1620,7 @@ function Readwise:checkPosition(opening)
     if fetched then self.last_check = os.time() end
 
     local percent = self:getLastPercent()
+    local base = entry.progress_base
     local remote = self:getSync():newerPosition(entry, percent, fetched, self:pageCount())
     if remote and self:isOnScreen(remote) then remote = nil end -- already on that page
     if not opening then self.opened_percent = percent end
@@ -1632,13 +1633,19 @@ function Readwise:checkPosition(opening)
     local format = math.floor(remote * 100 + 0.5) == math.floor(percent * 100 + 0.5) and "%.1f%%" or "%.0f%%"
     local function pct(v) return string.format(format, v * 100) end
     self.asking = true
+    -- Reader's position counts as known only once you've answered: if the document closes or
+    -- KOReader stops before that, the position here doesn't replace it, and you're asked again
+    entry.progress_base = base or percent
+    self.lib:flush()
     UIManager:show(ConfirmBox:new{
+        dismissable = false, -- (a stray tap isn't an answer)
         text = T(_("Readwise Reader is at %1 in this document. You're at %2 here.\n\nGo to %1?"), pct(remote), pct(percent)),
         ok_text = _("Go"),
         cancel_text = _("Stay here"),
         ok_callback = function()
             self.asking = nil
             if self:currentEntry() ~= entry then return end
+            entry.progress_base = remote
             self.lib:dropQueuedProgress(entry.id)
             entry.reading_progress = remote
             self.lib:flush()
@@ -1648,6 +1655,8 @@ function Readwise:checkPosition(opening)
         end,
         cancel_callback = function()
             self.asking = nil
+            entry.progress_base = remote
+            self.lib:flush()
             -- so that the Books to Readwise plugin doesn't ask about the same position
             self.ui:handleEvent(Event:new("ReadwiseStay", remote))
             send()

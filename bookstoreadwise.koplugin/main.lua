@@ -699,8 +699,15 @@ function ReadwiseBooks:checkBook(when)
         self.last_check = os.time()
         percent = self:currentPercent()
         if when == "sleep" and not readers and sync:movedElsewhere(here, lb) then return end
+        local base = sync:get("positions")[md5]
         if ask then remote = sync:newerPosition(here, lb, percent) end
         if readers and remote and remote < percent then remote = nil end
+        if remote and not self:isOnScreen(remote) then
+            -- it counts as known only once you've answered: if the book closes or KOReader stops
+            -- before that, an old page here doesn't replace it, and you're asked again
+            sync:get("positions")[md5] = base or percent
+            state():flush()
+        end
         -- (while you're being asked where to go on, nothing is sent: it could replace the newer
         -- position. It goes with the next reading.)
         if send and book and not remote and not (readers and self.ui.readwise.asking) and #sync:pending(book) > 0 then
@@ -745,17 +752,25 @@ function ReadwiseBooks:askPosition(file, remote, percent)
     local format = math.floor(remote * 100 + 0.5) == math.floor(percent * 100 + 0.5) and "%.1f%%" or "%.0f%%"
     local function pct(v) return string.format(format, v * 100) end
     self.asking = true
+    local md5 = self:openLink()
+    local function answered()
+        self.asking = nil
+        if not md5 then return end
+        Sync:new{ state = state() }:get("positions")[md5] = remote
+        state():flush()
+    end
     UIManager:show(ConfirmBox:new{
+        dismissable = false, -- (a stray tap isn't an answer)
         text = T(_("Readwise Books is at %1 in this book. You're at %2 here.\n\nGo to %1?"), pct(remote), pct(percent)),
         ok_text = _("Go"),
         cancel_text = _("Stay here"),
         ok_callback = function()
-            self.asking = nil
+            answered()
             if self:openFile() ~= file then return end
             self:onReadwiseJump(self:currentPercent())
             self:goToPosition(remote)
         end,
-        cancel_callback = function() self.asking = nil end,
+        cancel_callback = answered,
     })
 end
 
