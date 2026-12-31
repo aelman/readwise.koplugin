@@ -9,7 +9,7 @@ State (a LuaSettings-like store with readSetting/saveSetting/flush):
   positions = { [md5] = Readwise Books' position (0-1) this device last sent or saw }
   unsure = { [md5] = { {started, ended}, ... } } sent without getting an answer
   refused = { [md5] = { {item, tries}, ... } } sessions Readwise refused, to try again
-  stay   = { [md5] = position } you chose not to go there when the Reader plugin asked
+  stay   = { [md5] = position } you answered the Reader plugin's question about it
   jumps  = { [md5] = { {time, percent}, ... } } jumps to a position from Readwise
   shelved = { [md5] = "finished" } once marked finished, so it's done only once
   uploads = { [md5] = { state, id, title, file, tries, lost, wait_until } } EPUBs sent to
@@ -454,6 +454,17 @@ end
 -- positions Readwise has rounded, so a page's own position leads back to that page.
 function Sync.pageFor(position, pages)
     local page = math.ceil(position * pages - math.min(0.05 + pages * 0.00005, 0.5))
+    return math.max(1, math.min(page, pages))
+end
+
+--- The page to go to for a position (0-1) from another device, where a position is the end of
+-- the page that was open. With other page sizes that's usually in the middle of a page here,
+-- and the text being read starts on the page before.
+function Sync.landingPage(position, pages)
+    local at = position * pages
+    local whole = math.floor(at + 0.5)
+    -- (the same page sizes, apart from rounding: exactly that page)
+    local page = math.abs(at - whole) <= math.min(0.05 + pages * 0.00005, 0.5) and whole or math.floor(at)
     return math.max(1, math.min(page, pages))
 end
 

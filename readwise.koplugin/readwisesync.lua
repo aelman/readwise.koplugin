@@ -625,6 +625,17 @@ function Sync.pageFor(position, pages)
     return math.max(1, math.min(page, pages))
 end
 
+--- The page to go to for a position (0-1) from another device, where a position is the end of
+-- the page that was open. With other page sizes that's usually in the middle of a page here,
+-- and the text being read starts on the page before.
+function Sync.landingPage(position, pages)
+    local at = position * pages
+    local whole = math.floor(at + 0.5)
+    -- (the same page sizes, apart from rounding: exactly that page)
+    local page = math.abs(at - whole) <= math.min(0.05 + pages * 0.00005, 0.5) and whole or math.floor(at)
+    return math.max(1, math.min(page, pages))
+end
+
 --- How far apart (0-1) two positions must be to count as different places: more than two
 -- pages. In a long book that's a small fraction, in a short document at most 2%.
 -- @param pages the document's page count, if known

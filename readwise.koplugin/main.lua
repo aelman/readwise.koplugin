@@ -1569,21 +1569,24 @@ end
 
 --- The page that shows a position (0-1) in the open document, or nil when there are no
 -- fixed pages to go by (EPUBs and articles in scroll mode).
-function Readwise:pageAt(position)
+-- @param landing true for the page to go to, see Sync.landingPage
+function Readwise:pageAt(position, landing)
     local rolling = self.ui.rolling
     if rolling and self.ui.view.view_mode ~= "page" then return nil end
     local pages = self:pageCount()
     if not pages or pages < 1 then return nil end
-    return Sync.pageFor(position, pages)
+    return (landing and Sync.landingPage or Sync.pageFor)(position, pages)
 end
 
+--- Is it on this page, or would going there lead to this page?
 function Readwise:isOnScreen(position)
     local page = self:pageAt(position)
-    return page ~= nil and page == (self.ui.paging or self.ui.rolling).current_page
+    local current = (self.ui.paging or self.ui.rolling).current_page
+    return page ~= nil and (page == current or self:pageAt(position, true) == current)
 end
 
 function Readwise:goToPosition(position)
-    local page = self:pageAt(position)
+    local page = self:pageAt(position, true)
     if page then
         self.ui:handleEvent(Event:new("GotoPage", page))
     else
@@ -1660,6 +1663,8 @@ function Readwise:checkPosition(opening)
             self.lib:dropQueuedProgress(entry.id)
             entry.reading_progress = remote
             self.lib:flush()
+            -- (answered: Books to Readwise needn't ask about the same position)
+            self.ui:handleEvent(Event:new("ReadwiseStay", remote))
             self:jumpTo(remote)
             self:rememberOpenedPercent()
             send()
@@ -1696,7 +1701,11 @@ function Readwise:checkWhenOnline(try)
         self.wake_check = nil
         if not self:currentEntry() then return end
         -- Wi-Fi can drop again for a few seconds just after waking: a failed look-up is repeated
-        if not isOnline() or not self:checkPosition() then self:checkWhenOnline(try + 1) end
+        if not isOnline() then return self:checkWhenOnline(try + 1) end
+        local started = os.time()
+        if self:checkPosition() then return end
+        -- KOReader stands still while it waits for an answer, so do that fewer times
+        self:checkWhenOnline(try + (os.time() - started >= 4 and 2 or 1))
     end
     UIManager:scheduleIn(WAKE_WAITS[try], self.wake_check)
 end

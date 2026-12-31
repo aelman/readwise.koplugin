@@ -173,21 +173,24 @@ end
 
 --- The page that shows a position (0-1) in the open document, or nil when there are no
 -- fixed pages to go by (EPUBs and articles in scroll mode).
-function ReadwiseBooks:pageAt(position)
+-- @param landing true for the page to go to, see Sync.landingPage
+function ReadwiseBooks:pageAt(position, landing)
     local rolling = self.ui.rolling
     if rolling and self.ui.view.view_mode ~= "page" then return nil end
     local pages = self:pageCount()
     if not pages or pages < 1 then return nil end
-    return Sync.pageFor(position, pages)
+    return (landing and Sync.landingPage or Sync.pageFor)(position, pages)
 end
 
+--- Is it on this page, or would going there lead to this page?
 function ReadwiseBooks:isOnScreen(position)
     local page = self:pageAt(position)
-    return page ~= nil and page == (self.ui.paging or self.ui.rolling).current_page
+    local current = (self.ui.paging or self.ui.rolling).current_page
+    return page ~= nil and (page == current or self:pageAt(position, true) == current)
 end
 
 function ReadwiseBooks:goToPosition(position)
-    local page = self:pageAt(position)
+    local page = self:pageAt(position, true)
     if page then
         self.ui:handleEvent(Event:new("GotoPage", page))
     else
@@ -791,7 +794,7 @@ function ReadwiseBooks:onReadwiseJump(percent)
     end
 end
 
---- The Readwise Reader plugin asked about a position, and you stayed where you were.
+--- The Readwise Reader plugin asked about a position, and you answered (either way).
 function ReadwiseBooks:onReadwiseStay(position)
     local md5 = self:openLink()
     if not md5 then return end
@@ -825,7 +828,11 @@ function ReadwiseBooks:checkWhenOnline(try)
             return self:checkWhenOnline(try + 1)
         end
         -- Wi-Fi can drop again for a few seconds just after waking
-        if not self:checkBook("wake") then return self:checkWhenOnline(try + 1) end
+        local started = os.time()
+        if not self:checkBook("wake") then
+            -- (KOReader stands still while it waits for an answer, so do that fewer times)
+            return self:checkWhenOnline(try + (os.time() - started >= 4 and 2 or 1))
+        end
         self:sendOpenHighlights()
     end
     UIManager:scheduleIn(WAKE_WAITS[try], self.wake_check)
