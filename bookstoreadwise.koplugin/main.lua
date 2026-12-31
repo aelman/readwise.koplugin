@@ -1101,7 +1101,8 @@ function ReadwiseBooks:onReadwiseFinishedBooks()
     return true
 end
 
---- List the finished books on this device, all ticked, to remove them in one go.
+--- List the finished books on this device, to remove them in one go. Those that came from
+-- Readwise are ticked; your own files can't be downloaded again, so you tick those yourself.
 function ReadwiseBooks:showFinished()
     local books = self:finishedBooks()
     if #books == 0 then
@@ -1112,7 +1113,7 @@ function ReadwiseBooks:showFinished()
     for _i, b in ipairs(books) do
         b.size = lfs.attributes(b.file, "size") or 0
         b.open = self:isOpen(b.file)
-        b.ticked = not b.open
+        b.ticked = b.from_reader == true and not b.open
     end
     local function ticked()
         local out, size = {}, 0
@@ -1124,7 +1125,8 @@ function ReadwiseBooks:showFinished()
         end
         return out, util.getFriendlySize(size)
     end
-    local function items()
+    local items
+    function items()
         local chosen, size = ticked()
         local out = { {
             text = #chosen > 0 and T(_("Remove ticked books from this device: %1"), #chosen) or _("Tick the books to remove"),
@@ -1134,6 +1136,15 @@ function ReadwiseBooks:showFinished()
                 if #chosen > 0 then self:confirmClear(chosen, size, menu) end
             end,
         } }
+        local all = true
+        for _i, b in ipairs(books) do all = all and (b.ticked or b.open) end
+        table.insert(out, {
+            text = all and _("Untick all") or _("Tick all"),
+            callback = function()
+                for _i, b in ipairs(books) do b.ticked = not all and not b.open end
+                menu:switchItemTable(nil, items(), -1)
+            end,
+        })
         for _i, b in ipairs(books) do
             table.insert(out, {
                 text = (b.ticked and "☑ " or "☐ ") .. b.title,
@@ -1150,7 +1161,7 @@ function ReadwiseBooks:showFinished()
     end
     menu = Menu:new{
         title = _("Finished in Readwise"),
-        subtitle = _("Tap a book to keep it on this device"),
+        subtitle = _("Tap a book to tick or untick it"),
         item_table = items(),
         covers_fullscreen = true,
         is_borderless = true,

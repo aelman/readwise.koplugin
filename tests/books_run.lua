@@ -1080,6 +1080,26 @@ do
     end
     store2:saveSetting("links", old_links)
 
+    -- Finished books: your own files aren't ticked until you tick them
+    do
+        local lister = setmetatable({ ui = {}, finishedBooks = function() return {
+            { file = "/b/own.epub", title = "Own" }, { file = "/b/dl.epub", title = "Loaded", from_reader = true } } end,
+            confirmClear = function(self, books) self.chosen = books end }, { __index = Books })
+        lister:showFinished()
+        local m = shown[#shown]
+        m.switchItemTable = function(self, _, t) self.item_table = t end
+        local function ticks() return m.item_table[3].text .. "|" .. m.item_table[4].text .. "|" .. m.item_table[2].text end
+        check(ticks() == "☐ Own|☑ Loaded|Tick all", "finished books: only those from Readwise are ticked (" .. ticks() .. ")")
+        m.item_table[1].callback()
+        check(#lister.chosen == 1 and lister.chosen[1].title == "Loaded", "finished books: only ticked ones are removed")
+        m.item_table[2].callback()
+        check(ticks() == "☑ Own|☑ Loaded|Untick all", "finished books: tick all")
+        m.item_table[4].callback() m.item_table[1].callback()
+        check(#lister.chosen == 1 and lister.chosen[1].title == "Own", "finished books: untick one")
+        m.item_table[2].callback() m.item_table[2].callback()
+        check(ticks() == "☐ Own|☐ Loaded|Tick all" and m.item_table[1].dim, "finished books: untick all")
+    end
+
     -- moving to the new folder, with settings and what was sent
     local home = tmp .. "/move/plugins"
     os.execute(string.format("rm -rf '%s/move' && mkdir -p '%s' && cp -R '%s' '%s/readwisebooks.koplugin'", tmp, home, plugin, home))
