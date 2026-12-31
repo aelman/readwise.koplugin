@@ -305,6 +305,9 @@ local function summary(stats)
     local function books(list, text)
         if #list > 0 then table.insert(lines, T(text, table.concat(list, ", "))) end
     end
+    books(stats.refused, _("Readwise refused some reading sessions of: %1\nSync now tries them again."))
+    books(stats.given_up, _("Readwise kept refusing some reading sessions, so they aren't tried again: %1"))
+    books(stats.future, _("Some reading wasn't sent, because its date is in the future: %1\nCheck the date and time on this device."))
     books(stats.uploaded, _("Uploaded to Readwise: %1"))
     books(stats.processing, _("Uploaded, and Readwise is still processing: %1\nTheir reading is sent at a later sync."))
     books(stats.upload_failed, _("Couldn't upload: %1"))
