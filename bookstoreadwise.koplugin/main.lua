@@ -145,6 +145,18 @@ local function readerFolder()
     return home .. "/Readwise"
 end
 
+--- Tells which files belong to the Readwise Reader plugin: those it has a record of, wherever
+-- they are (its folder may have changed since), and anything in its folder.
+-- @return function(file) -> bool
+local function readerFiles()
+    local folder, files = readerFolder() .. "/", {}
+    local rs = readerSettings()
+    for _, entry in pairs(rs and rs:readSetting("docs") or {}) do
+        if type(entry) == "table" and entry.file then files[entry.file] = true end
+    end
+    return function(file) return files[file] == true or file:sub(1, #folder) == folder end
+end
+
 --- The open book's position (0-1), or nil.
 function ReadwiseBooks:currentPercent()
     if not (self.ui and self.ui.document) then return nil end
@@ -152,13 +164,19 @@ function ReadwiseBooks:currentPercent()
     return view and view:getLastPercent()
 end
 
+--- The open document's page count, or nil.
+function ReadwiseBooks:pageCount()
+    local rolling = self.ui.rolling
+    return rolling and self.ui.document.info.number_of_pages
+        or self.ui.paging and self.ui.paging.number_of_pages or nil
+end
+
 --- The page that shows a position (0-1) in the open document, or nil when there are no
 -- fixed pages to go by (EPUBs and articles in scroll mode).
 function ReadwiseBooks:pageAt(position)
     local rolling = self.ui.rolling
     if rolling and self.ui.view.view_mode ~= "page" then return nil end
-    local pages = rolling and self.ui.document.info.number_of_pages
-        or self.ui.paging and self.ui.paging.number_of_pages
+    local pages = self:pageCount()
     if not pages or pages < 1 then return nil end
     return Sync.pageFor(position, pages)
 end
@@ -183,9 +201,10 @@ end
 
 --- One book file as { md5, file, title, authors, ... } (see localBooks), or nil if it isn't
 -- one we sync.
-function ReadwiseBooks:localBook(file, skip_dir)
+-- @param is_readers see readerFiles
+function ReadwiseBooks:localBook(file, is_readers)
     local ext = file and util.getFileNameSuffix(file):lower()
-    local from_reader = file and file:sub(1, #skip_dir) == skip_dir
+    local from_reader = file and is_readers(file)
     if not file or not ReadwiseBooks.FORMATS[ext]
             or (from_reader and ext ~= "epub" and ext ~= "pdf")
             or lfs.attributes(file, "mode") ~= "file" then
@@ -219,13 +238,13 @@ end
 -- marked from_reader, so EPUBs are added to Readwise Books and PDFs synced only if already there.
 function ReadwiseBooks:localBooks()
     local ReadHistory = require("readhistory")
-    local skip_dir = readerFolder() .. "/"
+    local is_readers = readerFiles()
     local out, seen = {}, {}
     for _, item in ipairs(ReadHistory.hist or {}) do
         local file = item.file
         if file and not seen[file] then
             seen[file] = true
-            table.insert(out, self:localBook(file, skip_dir)) -- (nil adds nothing)
+            table.insert(out, self:localBook(file, is_readers)) -- (nil adds nothing)
         end
     end
     return out
@@ -579,7 +598,7 @@ function ReadwiseBooks:autoUpload(file)
         return false
     end
     if ReadwiseBooks.collectUpload() or self.syncing or self.asking or not isOnline() then return true end
-    local book = self:localBook(file, readerFolder() .. "/")
+    local book = self:localBook(file, readerFiles())
     if not book or book.from_reader then return false end
     local up = (s:readSetting("uploads") or {})[book.md5]
     if up and (up.state == "done" or up.state == "have") then return false end
@@ -666,26 +685,23 @@ function ReadwiseBooks:checkBook(when)
     local ok, err = pcall(function()
         local sync = Sync:new{
             api = API:new(self:token(), true), state = state(), db = db, device = deviceInfo(),
-            local_books = { self:localBook(file, readerFolder() .. "/") },
+            local_books = { self:localBook(file, readerFiles()) },
             update_shelves = state():readSetting("update_shelves") ~= false,
         }
         local book = sync:books()[1] -- nil without reading statistics
+        local here = book or { md5 = md5 }
+        here.pages = self:pageCount() or here.pages
         local got, lb = sync.api:getBook(link.book_id)
         if not got or not lb or lb.status == "deleted" then return end
         self.last_check = os.time()
         percent = self:currentPercent()
-        if when == "sleep" and not self:readerPluginAsks() and sync:movedElsewhere({ md5 = md5 }, lb) then return end
-        if ask then remote = sync:newerPosition(book or { md5 = md5 }, lb, percent) end
-        if send and book and #sync:pending(book) > 0 then
+        if when == "sleep" and not self:readerPluginAsks() and sync:movedElsewhere(here, lb) then return end
+        if ask then remote = sync:newerPosition(here, lb, percent) end
+        -- (while you're being asked where to go on, nothing is sent: it could replace the newer
+        -- position. It goes with the next reading.)
+        local reader = self.ui.readwise
+        if send and book and not remote and not (reader and reader.asking) and #sync:pending(book) > 0 then
             sync:sendBook(book, lb)
-            if remote then
-                -- what Readwise makes of both positions, so it isn't taken for news next time
-                local again, after = sync.api:getBook(link.book_id)
-                if again and after and type(after.progress) == "number" then
-                    sync:get("positions")[md5] = after.progress
-                    state():flush()
-                end
-            end
         end
     end)
     if db then db:close() end
@@ -700,7 +716,7 @@ function ReadwiseBooks:openBookToHighlight()
             or state():readSetting("send_highlights") ~= true then
         return nil
     end
-    local book = self:localBook(file, readerFolder() .. "/")
+    local book = self:localBook(file, readerFiles())
     if book and #Sync:new{ state = state() }:pendingHighlights(book) > 0 then return book end
     return nil
 end
@@ -722,7 +738,9 @@ function ReadwiseBooks:sendOpenHighlights()
 end
 
 function ReadwiseBooks:askPosition(file, remote, percent)
-    local function pct(v) return math.floor(v * 100 + 0.5) .. "%" end
+    -- two places in a long book can round to the same percent
+    local format = math.floor(remote * 100 + 0.5) == math.floor(percent * 100 + 0.5) and "%.1f%%" or "%.0f%%"
+    local function pct(v) return string.format(format, v * 100) end
     self.asking = true
     UIManager:show(ConfirmBox:new{
         text = T(_("Readwise Books is at %1 in this book. You're at %2 here.\n\nGo to %1?"), pct(remote), pct(percent)),

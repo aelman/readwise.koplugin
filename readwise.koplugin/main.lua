@@ -1491,11 +1491,12 @@ function Readwise:collectCurrent()
     local percent = self:getLastPercent()
     -- only send progress if the reader actually moved since opening (opening alone
     -- can round the position a little, which shouldn't overwrite Readwise's value)
+    local gap = math.min(0.005, Sync.placeGap(self:pageCount()))
     local moved = self.opened_percent == nil or percent == nil
-        or math.abs(percent - self.opened_percent) >= 0.005
+        or math.abs(percent - self.opened_percent) >= gap
     if percent and moved and entry.category ~= "pdf" then
         percent = math.floor(percent * 10000 + 0.5) / 10000
-        if math.abs(percent - (entry.reading_progress or 0)) >= 0.005 then
+        if math.abs(percent - (entry.reading_progress or 0)) >= gap then
             self.lib:queueUpdate(entry.id, { reading_progress = percent })
             entry.reading_progress = percent
         end
@@ -1556,13 +1557,19 @@ function Readwise:rememberOpenedPercent()
     end)
 end
 
+--- The open document's page count, or nil.
+function Readwise:pageCount()
+    local rolling = self.ui.rolling
+    return rolling and self.ui.document.info.number_of_pages
+        or self.ui.paging and self.ui.paging.number_of_pages or nil
+end
+
 --- The page that shows a position (0-1) in the open document, or nil when there are no
 -- fixed pages to go by (EPUBs and articles in scroll mode).
 function Readwise:pageAt(position)
     local rolling = self.ui.rolling
     if rolling and self.ui.view.view_mode ~= "page" then return nil end
-    local pages = rolling and self.ui.document.info.number_of_pages
-        or self.ui.paging and self.ui.paging.number_of_pages
+    local pages = self:pageCount()
     if not pages or pages < 1 then return nil end
     return Sync.pageFor(position, pages)
 end
@@ -1611,7 +1618,7 @@ function Readwise:checkPosition(opening)
     if fetched then self.last_check = os.time() end
 
     local percent = self:getLastPercent()
-    local remote = self:getSync():newerPosition(entry, percent, fetched)
+    local remote = self:getSync():newerPosition(entry, percent, fetched, self:pageCount())
     if remote and self:isOnScreen(remote) then remote = nil end -- already on that page
     if not opening then self.opened_percent = percent end
     local function send()
@@ -1619,7 +1626,9 @@ function Readwise:checkPosition(opening)
     end
     if not remote then return send() end
 
-    local function pct(v) return math.floor(v * 100 + 0.5) .. "%" end
+    -- two places in a long book can round to the same percent
+    local format = math.floor(remote * 100 + 0.5) == math.floor(percent * 100 + 0.5) and "%.1f%%" or "%.0f%%"
+    local function pct(v) return string.format(format, v * 100) end
     self.asking = true
     UIManager:show(ConfirmBox:new{
         text = T(_("Readwise Reader is at %1 in this document. You're at %2 here.\n\nGo to %1?"), pct(remote), pct(percent)),
@@ -1675,7 +1684,7 @@ function Readwise:onSuspend()
         self:collectCurrent()
         if self.asking or self.syncing or not self.lib:get("sync_on_close") then return end
         if self.lib:queuedProgress(entry.id) then
-            self:getSync():sendPosition(entry, self:fetchPosition(entry))
+            self:getSync():sendPosition(entry, self:fetchPosition(entry), self:pageCount())
         end
     end)
     if not ok then logger.warn("Readwise: saving position before sleep failed", err) end
