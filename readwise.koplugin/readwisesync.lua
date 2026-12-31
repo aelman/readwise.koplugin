@@ -625,12 +625,38 @@ function Sync.pageFor(position, pages)
     return math.max(1, math.min(page, pages))
 end
 
+--- The page to go to for a position (0-1) from another device, where a position is the end of
+-- the page that was open. With other page sizes that's usually in the middle of a page here,
+-- and the text being read starts on the page before.
+function Sync.landingPage(position, pages)
+    local at = position * pages
+    local whole = math.floor(at + 0.5)
+    -- (the same page sizes, apart from rounding: exactly that page)
+    local page = math.abs(at - whole) <= math.min(0.05 + pages * 0.00005, 0.5) and whole or math.floor(at)
+    return math.max(1, math.min(page, pages))
+end
+
 --- How far apart (0-1) two positions must be to count as different places: more than two
 -- pages. In a long book that's a small fraction, in a short document at most 2%.
 -- @param pages the document's page count, if known
 function Sync.placeGap(pages)
     if not pages or pages < 1 then return 0.02 end
     return math.min(0.02, math.max(0.0005, 2.5 / pages))
+end
+
+--- Is `remote` far enough from where you are to ask about it? One page further on is enough;
+-- further back, it takes more than two, as turning back a page to look isn't reading.
+function Sync.worthAsking(remote, percent, pages)
+    if remote < percent then return percent - remote >= Sync.placeGap(pages) end
+    local page = pages and pages > 0 and 0.98 / pages or 0.02 -- (positions are rounded)
+    return remote - percent >= math.min(0.02, math.max(0.0005, page))
+end
+
+--- The smallest move (0-1) that counts as turning a page, or as a change of position: half a
+-- page, or 0.5% in a short document.
+function Sync.turnGap(pages)
+    if not pages or pages < 1 then return 0.005 end
+    return math.min(0.005, math.max(0.0002, 0.5 / pages))
 end
 
 --- Reader's position, if it changed somewhere else since this device last knew it.
@@ -649,18 +675,16 @@ function Sync:newerPosition(entry, percent, fetched, pages)
         remote = entry.reading_progress
     end
     if not remote then return nil end
-    local base, gap = entry.progress_base, Sync.placeGap(pages)
+    local base = entry.progress_base
     if not queued then entry.reading_progress = remote end
     -- (the old base is kept then, so that several small steps add up to a change)
-    local unchanged = base and math.abs(remote - base) < math.min(0.005, gap)
+    local unchanged = base and math.abs(remote - base) < Sync.turnGap(pages)
     if not unchanged then entry.progress_base = remote end
     self.lib:flush()
     if unchanged or remote <= 0.01 or not percent then return nil end
     -- never compared before (older plugin version): unsent progress here is probably newer
     if not base and queued then return nil end
-    -- apps round positions a little differently
-    if math.abs(remote - percent) < gap then return nil end
-    return remote
+    return Sync.worthAsking(remote, percent, pages) and remote or nil
 end
 
 --- Send only this document's queued position (before the device sleeps), unless Reader's
@@ -671,7 +695,7 @@ end
 function Sync:sendPosition(entry, fetched, pages)
     local queued = self.lib:queuedProgress(entry.id)
     if not queued or not fetched then return false end
-    if entry.progress_base and math.abs(fetched - entry.progress_base) >= math.min(0.005, Sync.placeGap(pages)) then
+    if entry.progress_base and math.abs(fetched - entry.progress_base) >= Sync.turnGap(pages) then
         return false
     end
     if not self.api:updateDocument(entry.id, { reading_progress = queued }, "quick") then return false end
@@ -681,6 +705,21 @@ function Sync:sendPosition(entry, fetched, pages)
     return true
 end
 
+Sync.POSITION_CHECKS = 10 -- positions looked up before sending, at most (Readwise allows 20 a minute)
+
+--- Has someone read further on in Reader, or on another device, than the queued position?
+-- Then it isn't sent, and you're asked when you open the document here.
+-- @return Reader's position, or nil to go ahead (also when it can't be looked up)
+function Sync:furtherInReader(item)
+    local entry, queued = self.lib:getDoc(item.id), item.fields.reading_progress
+    if not queued or not entry or not entry.progress_base then return nil end
+    local there = self.api:getProgress(item.id)
+    if there and there < 0.99 and there > queued + 0.0005 and math.abs(there - entry.progress_base) >= 0.0005 then
+        return there
+    end
+    return nil
+end
+
 --- Send queued updates and highlights.
 -- @return sent_count, err (err is set when we stopped because of a network problem)
 function Sync:flushQueue()
@@ -688,9 +727,20 @@ function Sync:flushQueue()
     local remaining = {}
     local sent = 0
     local stop_err
+    local checks = 0
     for _, item in ipairs(queue) do
+        if not stop_err and item.op == "update" and item.fields.reading_progress and checks < Sync.POSITION_CHECKS then
+            checks = checks + 1
+            local there = self:furtherInReader(item)
+            if there then
+                item.fields.reading_progress = nil
+                self.lib:getDoc(item.id).reading_progress = there
+            end
+        end
         if stop_err then
             table.insert(remaining, item)
+        elseif item.op == "update" and next(item.fields) == nil then -- luacheck: ignore 542
+            -- only had a position that's not to be sent
         elseif item.op == "update" then
             local ok, err, code = self.api:updateDocument(item.id, item.fields)
             if ok then

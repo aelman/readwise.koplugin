@@ -370,6 +370,24 @@ check(ps and ps.sessions == 1 and #fake.sessions == 2 and fake.sessions[1].start
 check(pst.data.unsure.pos == nil and #sync:pending(pb) == 0, "lost answer: settled")
 w:close(); db:close()
 
+do -- the text at the top of the other device's page is on the page gone to, or barely before it
+    local exact, skipped, early = true, 0, 0
+    for _, other in ipairs({ 1571, 1200 }) do
+        for page = 2, other do
+            local sent = math.floor(page / other * 10000 + 0.5) / 10000
+            exact = exact and Sync.landingPage(sent, other) == page
+            local start = (page - 1) / other * 1336 -- in pages here
+            local landed = Sync.landingPage(sent, 1336)
+            skipped = math.max(skipped, landed - 1 - start)
+            early = math.max(early, start - landed)
+        end
+    end
+    check(exact, "landing: with the same page sizes, exactly that page")
+    check(skipped < 0.3 and early < 0.3, "landing: with other page sizes, the text being read ("
+        .. string.format("%.2f, %.2f", skipped, early) .. ")")
+    check(Sync.landingPage(0.3049, 1336) == 407 and Sync.landingPage(0, 10) == 1 and Sync.landingPage(1, 10) == 10, "landing: examples")
+end
+
 -- a chapter read on another device, while this one has an old page open
 do
     dbpath = tmp .. "/longbook.sqlite3"
@@ -399,6 +417,16 @@ do
     check(send(long) == 0 and lst.data.positions.long == 0.2882 and lst.data.sent.long == nil,
         "long book: an old page left open waits, and isn't lost")
     check(lsync:newerPosition(book, long, 0.28817) == 0.3011, "long book: asks about it")
+    do
+        local d = store()
+        local near = Sync:new{ api = fake, state = d, db = db, device = device, local_books = { file }, now = T0 + 500 }
+        local there = { id = 2, progress = 0.3049 }
+        near:get("positions").long = 0.3031
+        check(near:movedElsewhere(book, there) and near:newerPosition(book, there, 0.303144) == 0.3049,
+            "long book: 2.3 pages between two Kindles is asked about")
+        near:get("positions").long = 0.3031
+        check(near:newerPosition(book, { id = 2, progress = 0.3033 }, 0.303144) == nil, "long book: less than a page isn't")
+    end
     -- "Go", then sleep before a page was read there
     lsync:addJump("long", 0.28817)
     file.percent = 0.3009
@@ -413,6 +441,11 @@ do
     addRows(1, { {404, 5000, 90, 1336} })
     lsync.now, file.percent = T0 + 5100, 0.3024
     check(send(long) == 1, "long book: after staying, reading here is sent")
+    -- "Stay here" in the Reader plugin's question
+    long.progress = 0.38
+    lst.data.stay.long = 0.38
+    check(lsync:newerPosition(book, long, 0.3024) == nil and lst.data.positions.long == 0.38 and lst.data.stay.long == nil,
+        "long book: not asked twice about a place you turned down")
     -- real reading, further back
     long.progress = 0.4
     addRows(1, { {405, 9000, 60, 1336}, {406, 9060, 60, 1336}, {407, 9120, 60, 1336}, {408, 9180, 60, 1336}, {409, 9240, 60, 1336} })

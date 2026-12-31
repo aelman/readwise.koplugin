@@ -65,6 +65,11 @@ local server = {
     reject_v3_highlight = false,
 }
 local api = {}
+function api:getProgress(id)
+    if server.fail_network then return nil end
+    server.looked_up = (server.looked_up or 0) + 1
+    return (server.progress or {})[id]
+end
 function api:listDocuments(params, on_page)
     table.insert(server.calls, "list " .. (params.location or "*") .. " " .. tostring(params.updatedAfter))
     if server.fail_network then return false, "network_error" end
@@ -646,13 +651,67 @@ p.progress_base, p.reading_progress = 0.2882, 0.2882
 check(sync:newerPosition(p, 0.28817, 0.3011, 1336) == 0.3011, "long book: asks about a chapter read elsewhere")
 check(sync:newerPosition(p, 0.28817, 0.3011, 1336) == nil, "long book: asks once")
 p.progress_base = 0.2882
-check(sync:newerPosition(p, 0.28817, 0.2889, 1336) == nil and sync:newerPosition(p, 0.28817, 0.2896, 1336) == nil,
-    "long book: a page or two isn't asked about")
-check(sync:newerPosition(p, 0.28817, 0.2905, 1336) == 0.2905, "long book: small steps elsewhere add up")
+check(sync:newerPosition(p, 0.28817, 0.2885, 1336) == nil, "long book: less than a page isn't asked about")
+check(sync:newerPosition(p, 0.28817, 0.2890, 1336) == 0.2890, "long book: one page further on is asked about")
+p.progress_base = 0.2882
+check(sync:newerPosition(p, 0.28817, 0.2868, 1336) == nil and sync:newerPosition(p, 0.28817, 0.2855, 1336) == 0.2855,
+    "long book: turned back a page or two isn't asked about, more is")
+do -- the text at the top of the other device's page is on the page gone to, or barely before it
+    local exact, skipped, early = true, 0, 0
+    for _, other in ipairs({ 1571, 1200 }) do
+        for page = 2, other do
+            local sent = math.floor(page / other * 10000 + 0.5) / 10000
+            exact = exact and Sync.landingPage(sent, other) == page
+            local start = (page - 1) / other * 1336 -- in pages here
+            local landed = Sync.landingPage(sent, 1336)
+            skipped = math.max(skipped, landed - 1 - start)
+            early = math.max(early, start - landed)
+        end
+    end
+    check(exact, "landing: with the same page sizes, exactly that page")
+    check(skipped < 0.3 and early < 0.3, "landing: with other page sizes, the text being read ("
+        .. string.format("%.2f, %.2f", skipped, early) .. ")")
+    check(Sync.landingPage(0.3049, 1336) == 407 and Sync.landingPage(0, 10) == 1 and Sync.landingPage(1, 10) == 10, "landing: examples")
+end
+
+p.progress_base = 0.3031
+check(sync:newerPosition(p, 0.303144, 0.3049, 1336) == 0.3049, "long book: 2.3 pages between two Kindles is asked about")
 p.progress_base = 0.2882
 lib:queueUpdate(p.id, { reading_progress = 0.2890 })
 check(sync:sendPosition(p, 0.2915, 1336) == false, "long book: a few pages read elsewhere aren't replaced at sleep")
 lib:setQueue({})
+check(Sync.turnGap(1571) < 1 / 1571 and Sync.turnGap(1571) > 0.0002 and Sync.turnGap(20) == 0.005 and Sync.turnGap(nil) == 0.005,
+    "long book: one page turned counts as moving")
+-- closing sends the position, unless someone read further on elsewhere
+p.progress_base = 0.2882
+server.progress = { [p.id] = 0.303 }
+lib:queueUpdate(p.id, { reading_progress = 0.2890 })
+server.calls = {}
+sync:flushQueue()
+check(#server.calls == 0 and #lib:queue() == 0 and p.progress_base == 0.2882, "closing: a place further on in Reader is kept")
+check(sync:newerPosition(p, 0.2890, 0.303, 1336) == 0.303, "closing: and it's asked about next time")
+p.progress_base = 0.2882
+lib:queueUpdate(p.id, { reading_progress = 0.2890, location = "later" })
+sync:flushQueue()
+check(#server.calls == 1 and server.calls[1] == "update POS later nil", "closing: other changes are still sent")
+server.progress[p.id] = 0.2882
+lib:queueUpdate(p.id, { reading_progress = 0.303 })
+sync:flushQueue()
+check(p.progress_base == 0.303, "closing: sent when Reader hasn't changed")
+server.progress[p.id] = 0.35
+p.progress_base = 0.35 -- asked about, and you stayed
+lib:queueUpdate(p.id, { reading_progress = 0.304 })
+sync:flushQueue()
+check(p.progress_base == 0.304, "closing: sent after you chose to stay")
+server.progress = nil
+server.looked_up = 0
+for i = 1, Sync.POSITION_CHECKS + 5 do
+    lib:allDocs()["Q" .. i] = { id = "Q" .. i, progress_base = 0.1 }
+    lib:queueUpdate("Q" .. i, { reading_progress = 0.2 })
+end
+sync:flushQueue()
+check(server.looked_up == Sync.POSITION_CHECKS and #lib:queue() == 0, "closing: a limited number is looked up, all are sent")
+for i = 1, Sync.POSITION_CHECKS + 5 do lib:removeDoc("Q" .. i) end
 p.progress_base = 0.4
 check(sync:newerPosition(p, 0.4, 0.415, 20) == nil, "short document: still 2%")
 p.progress_base = nil

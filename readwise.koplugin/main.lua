@@ -1489,9 +1489,10 @@ function Readwise:collectCurrent()
     if not entry then return end
 
     local percent = self:getLastPercent()
-    -- only send progress if the reader actually moved since opening (opening alone
-    -- can round the position a little, which shouldn't overwrite Readwise's value)
-    local gap = math.min(0.005, Sync.placeGap(self:pageCount()))
+    -- only send progress if a page was turned since opening or waking (opening alone can
+    -- round the position a little, which shouldn't overwrite Readwise's value). One page is
+    -- enough: the count starts again at each waking, so short stretches would never be sent.
+    local gap = Sync.turnGap(self:pageCount())
     local moved = self.opened_percent == nil or percent == nil
         or math.abs(percent - self.opened_percent) >= gap
     if percent and moved and entry.category ~= "pdf" then
@@ -1547,7 +1548,9 @@ function Readwise:onReaderReady()
         self.lib:flush()
     end
     -- let the page show first; the check can take a moment
-    UIManager:scheduleIn(1, function() self:checkPosition(true) end)
+    UIManager:scheduleIn(1, function()
+        if not self:checkPosition(true) then self:checkWhenOnline(1) end
+    end)
 end
 
 --- Baseline position, taken after any jump has happened.
@@ -1566,21 +1569,24 @@ end
 
 --- The page that shows a position (0-1) in the open document, or nil when there are no
 -- fixed pages to go by (EPUBs and articles in scroll mode).
-function Readwise:pageAt(position)
+-- @param landing true for the page to go to, see Sync.landingPage
+function Readwise:pageAt(position, landing)
     local rolling = self.ui.rolling
     if rolling and self.ui.view.view_mode ~= "page" then return nil end
     local pages = self:pageCount()
     if not pages or pages < 1 then return nil end
-    return Sync.pageFor(position, pages)
+    return (landing and Sync.landingPage or Sync.pageFor)(position, pages)
 end
 
+--- Is it on this page, or would going there lead to this page?
 function Readwise:isOnScreen(position)
     local page = self:pageAt(position)
-    return page ~= nil and page == (self.ui.paging or self.ui.rolling).current_page
+    local current = (self.ui.paging or self.ui.rolling).current_page
+    return page ~= nil and (page == current or self:pageAt(position, true) == current)
 end
 
 function Readwise:goToPosition(position)
-    local page = self:pageAt(position)
+    local page = self:pageAt(position, true)
     if page then
         self.ui:handleEvent(Event:new("GotoPage", page))
     else
@@ -1609,46 +1615,70 @@ end
 --- If you read on (or went back) in Reader or on another device, ask whether to go there.
 -- @param opening true when the document was just opened. Otherwise (after waking or
 --   reconnecting) the position here is sent too, once Reader's has been checked.
+-- @return false if Reader's position couldn't be looked up, so it's worth trying again
 function Readwise:checkPosition(opening)
     local entry = self:currentEntry()
-    if not entry or self.asking or self.syncing then return end
+    local books = self.ui.readwisebooks
+    if not entry or self.asking or self.syncing or (books and books.asking) then return true end
     if not opening then self:collectCurrent() end
     local fetched = self:fetchPosition(entry)
-    if not opening and not fetched then return end
+    if not fetched then logger.info("Readwise: Reader's position couldn't be looked up") end
+    if not opening and not fetched then return not self:hasToken() end
     if fetched then self.last_check = os.time() end
 
     local percent = self:getLastPercent()
+    local base = entry.progress_base
     local remote = self:getSync():newerPosition(entry, percent, fetched, self:pageCount())
     if remote and self:isOnScreen(remote) then remote = nil end -- already on that page
+    -- (KOReader's log then shows why you were asked, or weren't)
+    logger.info("Readwise: position in Reader", tostring(fetched), "known", tostring(base), "here", tostring(percent),
+        "pages", tostring(self:pageCount()), remote and "asking" or "not asking")
     if not opening then self.opened_percent = percent end
     local function send()
         if not opening and self.lib:get("sync_on_close") then self:flushIfOnline(false) end
     end
-    if not remote then return send() end
+    local looked = fetched ~= nil or not self:hasToken()
+    if not remote then
+        send()
+        return looked
+    end
 
     -- two places in a long book can round to the same percent
     local format = math.floor(remote * 100 + 0.5) == math.floor(percent * 100 + 0.5) and "%.1f%%" or "%.0f%%"
     local function pct(v) return string.format(format, v * 100) end
     self.asking = true
+    -- Reader's position counts as known only once you've answered: if the document closes or
+    -- KOReader stops before that, the position here doesn't replace it, and you're asked again
+    entry.progress_base = base or percent
+    self.lib:flush()
     UIManager:show(ConfirmBox:new{
+        dismissable = false, -- (a stray tap isn't an answer)
         text = T(_("Readwise Reader is at %1 in this document. You're at %2 here.\n\nGo to %1?"), pct(remote), pct(percent)),
         ok_text = _("Go"),
         cancel_text = _("Stay here"),
         ok_callback = function()
             self.asking = nil
             if self:currentEntry() ~= entry then return end
+            entry.progress_base = remote
             self.lib:dropQueuedProgress(entry.id)
             entry.reading_progress = remote
             self.lib:flush()
+            -- (answered: Books to Readwise needn't ask about the same position)
+            self.ui:handleEvent(Event:new("ReadwiseStay", remote))
             self:jumpTo(remote)
             self:rememberOpenedPercent()
             send()
         end,
         cancel_callback = function()
             self.asking = nil
+            entry.progress_base = remote
+            self.lib:flush()
+            -- so that the Books to Readwise plugin doesn't ask about the same position
+            self.ui:handleEvent(Event:new("ReadwiseStay", remote))
             send()
         end,
     })
+    return true
 end
 
 -- Sleep and wake ------------------------------------------------------------
@@ -1670,7 +1700,12 @@ function Readwise:checkWhenOnline(try)
     self.wake_check = function()
         self.wake_check = nil
         if not self:currentEntry() then return end
-        if isOnline() then self:checkPosition() else self:checkWhenOnline(try + 1) end
+        -- Wi-Fi can drop again for a few seconds just after waking: a failed look-up is repeated
+        if not isOnline() then return self:checkWhenOnline(try + 1) end
+        local started = os.time()
+        if self:checkPosition() then return end
+        -- KOReader stands still while it waits for an answer, so do that fewer times
+        self:checkWhenOnline(try + (os.time() - started >= 4 and 2 or 1))
     end
     UIManager:scheduleIn(WAKE_WAITS[try], self.wake_check)
 end
