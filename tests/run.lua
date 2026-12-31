@@ -916,5 +916,172 @@ do
     check(Sync.pageFor(0, 14) == 1 and Sync.pageFor(1, 14) == 14 and Sync.pageFor(1.2, 14) == 14, "page: stays in range")
 end
 
+-- reading time: 265 words a minute, rounded up, as Reader does
+do
+    local Html = require("readwisehtml")
+    local right = true
+    for words, minutes in pairs({ [265] = 1, [266] = 2, [530] = 2, [1800] = 7, [1855] = 7, [1856] = 8, [100000] = 378 }) do
+        if Html.readingMinutes(words) ~= minutes then right = false end
+    end
+    check(right, "reading time: same as Reader's")
+    check(Html.readingMinutes(1) == 1 and not Html.readingMinutes(0) and not Html.readingMinutes(nil), "reading time: none without words")
+
+    local old = { locations = lib:get("locations"), docs = server.docs }
+    for id in pairs(lib:allDocs()) do lib:removeDoc(id) end
+    lib:set("locations", { new = true })
+    local function article(id, words) return { id = id, title = id, location = "new", category = "article", html_content = "<p>x</p>",
+        saved_at = "2027-01-01", parent_id = NULL, image_url = NULL, word_count = words } end
+    server.docs = { article("01TIMEa", 1800), article("01TIMEb", NULL) }
+    local drawn, stamped, stamp_answer, cover_result = {}, {}, 2000, "set"
+    local function run()
+        drawn, stamped = {}, {}
+        return Sync:new(lib, api, {
+            set_cover = function(_, _, _, info) table.insert(drawn, info.minutes or "none") return cover_result, 1000 end,
+            stamp_cover = function(_, minutes, size) table.insert(stamped, minutes .. "/" .. size) return stamp_answer end,
+        }):syncAll()
+    end
+    run()
+    local a, b = lib:getDoc("01TIMEa"), lib:getDoc("01TIMEb")
+    table.sort(drawn, function(x, y) return tostring(x) < tostring(y) end)
+    check(table.concat(drawn, ",") == "7,none" and #stamped == 0 and a.cover_minutes == 7 and b.cover_minutes == nil, "cover time: drawn on new covers")
+    a.cover_minutes = nil -- as a cover from before
+    local st = run()
+    check(#drawn == 0 and table.concat(stamped) == "7/1000" and st.times == 1 and a.cover_size == 2000 and a.cover_minutes == 7,
+        "cover time: added to an older cover")
+    run()
+    check(#stamped == 0, "cover time: added once")
+    server.docs[2].word_count = 300
+    run()
+    check(table.concat(stamped) == "2/1000", "cover time: added once Readwise knows the length")
+    a.cover_minutes, stamp_answer = nil, nil
+    run()
+    run()
+    check(#stamped == 0 and a.cover_minutes == false and a.cover_size == 2000, "cover time: not tried again when it can't be added")
+    a.cover, a.cover_size, a.cover_minutes, cover_result = nil, nil, nil, "exists"
+    run()
+    run()
+    check(#stamped == 0 and a.cover == 2, "cover time: your own cover left alone")
+    for id in pairs(lib:allDocs()) do lib:removeDoc(id) end
+    lib:set("locations", old.locations)
+    server.docs = old.docs
+end
+
+-- one copy of each EPUB
+do
+    local Epubs = require("readwiseepubs")
+    local function book(title, authors) return { title = title, authors = authors } end
+    check(Epubs.sameBook(book("The Baker's Umbrella", "Nora Quill"), book("The Baker\226\128\153s Umbrella", "Quill, Nora")),
+        "epubs: quotes and name order don't matter")
+    check(not Epubs.sameBook(book("Lantern Street", "Nora Quill"), book("Lantern Street: Book 2", "Nora Quill"))
+        and not Epubs.sameBook(book("Issue 241", "N"), book("Issue 242", "N")), "epubs: parts of a series differ")
+    check(not Epubs.sameBook(book("Selected Poems", "Ann Smith"), book("Selected Poems", "Bob Jones")), "epubs: same title, other author")
+    check(Epubs.sameBook(book("Far Harbour", nil), book("Far Harbour", "Ivo Penn")), "epubs: author not known")
+    check(not Epubs.sameBook(book(nil, "A"), book(nil, "A")) and not Epubs.sameBook(book("", "A"), book("", "A")), "epubs: no title, no match")
+    local t, a = Epubs.parseOpf([[<package><metadata xmlns:dc="x"><dc:title id="t">Orla&#8217;s &amp; Co</dc:title>
+        <dc:creator opf:role="aut">Ann B</dc:creator><dc:creator>Cy D</dc:creator><dc:title>Other</dc:title></metadata></package>]])
+    check(t == "Orla\226\128\153s & Co" and a == "Ann B, Cy D", "epubs: title and authors read")
+
+    -- finding files
+    local root = TMP .. "/dev"
+    for _, d in ipairs({ "", "/documents", "/documents/My Books", "/documents/b.sdr", "/koreader", "/koreader/x", "/.hidden", "/Readwise" }) do
+        os.execute('mkdir -p "' .. root .. d .. '"')
+    end
+    local function put(path) local fh = io.open(root .. path, "w") fh:write("x") fh:close() end
+    for _, f in ipairs({ "/documents/a.epub", "/documents/My Books/b.EPUB", "/documents/b.sdr/c.epub", "/koreader/x/help.epub",
+        "/.hidden/d.epub", "/documents/._a.epub", "/documents/note.txt", "/Readwise/r.epub" }) do put(f) end
+    local found = {}
+    for _, e in ipairs(Epubs.find({ root .. "/Readwise", root, TMP .. "/none" }, function(p) return p end)) do table.insert(found, e.file:sub(#root + 1)) end
+    table.sort(found)
+    check(table.concat(found, " ") == "/Readwise/r.epub /documents/My Books/b.EPUB /documents/a.epub", "epubs: found once each, KOReader's and hidden ones left out")
+    local reads = 0
+    local function read() reads = reads + 1 return "T", "A" end
+    local list = { { file = "/1", size = 1, mtime = 1 }, { file = "/2", size = 1, mtime = 1 } }
+    local cache = Epubs.addInfo(list, nil, read)
+    list[2].mtime = 2
+    cache = Epubs.addInfo({ list[2] }, cache, read)
+    check(reads == 3 and cache["/1"] == nil and list[2].title == "T", "epubs: only new and changed files are read")
+
+    local ranked = Epubs.rank({ { file = "/dl", id = "x" }, { file = "/own" }, { file = "/old", opened = true, last_read = 5, highlights = 9 },
+        { file = "/new", opened = true, last_read = 9 } })
+    check(ranked[1].file == "/new" and ranked[2].file == "/old" and ranked[3].file == "/own" and ranked[4].file == "/dl",
+        "epubs: last read first, then your own file")
+
+    -- syncing
+    local old = { locations = lib:get("locations"), docs = server.docs, download = api.downloadFile }
+    for id in pairs(lib:allDocs()) do lib:removeDoc(id) end
+    lib:setQueue({})
+    lib:set("locations", { new = true })
+    local device, fetched = {}, {} -- device: files other than downloads, and what's known about any file
+    api.downloadFile = function(url, path) table.insert(fetched, url) local fh = io.open(path, "w") fh:write("x") fh:close() return true end
+    local own = root .. "/documents/a.epub"
+    local function run()
+        fetched = {}
+        return Sync:new(lib, api, { epubs = function()
+            local out = {}
+            for file, info in pairs(device) do
+                local e = { file = file, size = 1 }
+                for k, v in pairs(info) do e[k] = v end
+                if Sync.fileExists(file) then table.insert(out, e) end
+            end
+            for _, d in pairs(lib:allDocs()) do
+                if d.file and Sync.fileExists(d.file) and not device[d.file] then table.insert(out, { file = d.file, size = 2, title = d.title, authors = d.author }) end
+            end
+            return out
+        end, same_content = function(x, y) return x.md5 ~= nil and x.md5 == y.md5 end })
+    end
+    local function epub(id, title) return { id = id, title = title, author = "Nora Quill", location = "new", category = "epub",
+        raw_source_url = id, saved_at = "2027-01-01", parent_id = NULL } end
+    server.docs = { epub("01DUPa", "Orla\226\128\153s Day") }
+    device[own] = { title = "Orla's Day", authors = "Nora Quill" }
+    local st = run():syncAll()
+    check(#fetched == 0 and lib:getDoc("01DUPa").file == nil and st.duplicates == 0, "epubs: a book that's already here isn't downloaded")
+    check(run():findCopy(lib:getDoc("01DUPa")) == own, "epubs: Browse opens the copy that's here")
+    -- both there, from an earlier version
+    device[own] = nil
+    run():syncAll()
+    local dl = lib:getDoc("01DUPa").file
+    check(#fetched == 1 and Sync.fileExists(dl), "epubs: downloaded when there's no other copy")
+    device[own] = { title = "Orla's Day", authors = "Nora Quill" }
+    device[dl] = { title = "x", opened = true, last_read = 3 }
+    st = run():syncAll()
+    check(st.copies_removed == 0 and st.duplicates == 1 and Sync.fileExists(dl) and Sync.fileExists(own), "epubs: an opened copy is never removed by a sync")
+    device[dl] = nil
+    st = run():syncAll()
+    check(st.copies_removed == 1 and st.duplicates == 0 and not Sync.fileExists(dl) and Sync.fileExists(own), "epubs: unopened download removed, your file kept")
+    run():syncAll()
+    check(#fetched == 0, "epubs: and not downloaded again")
+    -- the same file under another title
+    lib:removeDoc("01DUPa")
+    device[own] = { title = "Scan 0001", md5 = "m" }
+    run():syncAll()
+    dl = lib:getDoc("01DUPa").file
+    device[dl] = { size = 1, md5 = "m" }
+    st = run():syncAll()
+    device[dl] = nil
+    run():syncAll()
+    check(st.copies_removed == 1 and #fetched == 0, "epubs: same file with another title removed, and not downloaded again")
+    os.remove(own)
+    run():syncAll()
+    check(#fetched == 1, "epubs: downloaded again once the other copy is gone")
+    -- the same book in Readwise twice
+    put("/documents/a.epub") device[own] = nil
+    server.docs = { epub("01DUPa", "Orla's Day"), epub("01DUPb", "Orla's Day") }
+    st = run():syncAll()
+    local n = (lib:getDoc("01DUPa").file and 1 or 0) + (lib:getDoc("01DUPb").file and 1 or 0)
+    check(n == 1 and st.duplicates == 0, "epubs: saved to Readwise twice, one copy here")
+    -- choosing a copy
+    lib:getDoc("01DUPa").copy, lib:getDoc("01DUPb").copy = nil, nil
+    dl = lib:getDoc("01DUPa").file or lib:getDoc("01DUPb").file
+    device[own] = { title = "Orla's Day", opened = true, last_read = 1 }
+    device[dl] = { opened = true, last_read = 2 }
+    local s = run()
+    local groups = s:duplicateEpubs()
+    check(#groups == 1 and groups[1][1].file == dl and groups[1][1].id ~= nil and groups[1][2].id == nil, "epubs: choices, best first")
+    check(s:removeCopy(groups[1][2], groups[1][1]) and not Sync.fileExists(own) and Sync.fileExists(dl), "epubs: the other one deleted")
+    for id in pairs(lib:allDocs()) do lib:removeDoc(id) end
+    lib:set("locations", old.locations)
+    api.downloadFile, server.docs = old.download, old.docs
+end
+
 print(failures == 0 and "ALL PASSED" or (failures .. " FAILED"))
 os.exit(failures == 0 and 0 or 1)

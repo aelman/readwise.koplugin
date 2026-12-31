@@ -829,10 +829,10 @@ do
     local items = {}
     ui.readwisebooks:addToMainMenu(items) ui.readwise:addToMainMenu(items)
     local top = texts(items.readwise.sub_item_table)
-    check(items.readwisebooks == nil and items.readwise.text == "Readwise" and table.concat(top, "|", 1, 8)
-        == "Sync now|Sync articles only|Sync books only|Browse|Current document|Open Readwise folder|Match books|Check for updates"
-        and top[9] == "Settings" and top[10]:find("^Books") and #top == 10, "menu: one for both")
-    local set = items.readwise.sub_item_table[9].sub_item_table
+    check(items.readwisebooks == nil and items.readwise.text == "Readwise" and table.concat(top, "|", 1, 9)
+        == "Sync now|Sync articles only|Sync books only|Browse|Current document|Open Readwise folder|Match books|Duplicate EPUBs|Check for updates"
+        and top[10] == "Settings" and top[11]:find("^Books") and #top == 11, "menu: one for both")
+    local set = items.readwise.sub_item_table[10].sub_item_table
     check(table.concat(texts(set), "|") == "Access token (set)|Test connection|Articles|Books" and #set[3].sub_item_table >= 9
         and texts(set[3].sub_item_table)[1] == "Locations to download" and #set[4].sub_item_table == 6, "menu: settings of both")
     local only = {}
@@ -840,7 +840,7 @@ do
     check(only.readwisebooks.text == "Readwise Books" and #only.readwisebooks.sub_item_table == 4, "menu: only Readwise Books")
     only = {}
     setmetatable({ ui = {}, lib = ui.readwise.lib }, { __index = Reader }):addToMainMenu(only)
-    check(only.readwise.text == "Readwise Reader" and #only.readwise.sub_item_table == 6, "menu: only Readwise Reader")
+    check(only.readwise.text == "Readwise Reader" and #only.readwise.sub_item_table == 7, "menu: only Readwise Reader")
     only = {}
     setmetatable({ ui = { readwise = {} } }, { __index = Books }):addToMainMenu(only)
     check(only.readwisebooks ~= nil, "menu: with an older Readwise Reader")

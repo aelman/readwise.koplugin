@@ -29,6 +29,7 @@ local API = require("readwiseapi")
 local Library = require("readwiselibrary")
 local Sync = require("readwisesync")
 local Collections = require("readwisecollections")
+local Epubs = require("readwiseepubs")
 local Query = require("readwisequery")
 
 local NAMES = Sync.LOCATION_NAMES
@@ -196,6 +197,14 @@ function Readwise:getSync()
         set_cover = function(path, data, ext, info)
             return self:setCover(path, data, ext, info)
         end,
+        stamp_cover = function(path, minutes, ours_size) return self:stampCover(path, minutes, ours_size) end,
+        epubs = function() return self:findEpubs() end,
+        same_content = function(a, b)
+            a.md5 = a.md5 or util.partialMD5(a.file)
+            b.md5 = b.md5 or util.partialMD5(b.file)
+            return a.md5 ~= nil and a.md5 == b.md5
+        end,
+        canonical = require("ffi/util").realpath,
         move_file = function(from, to) return self:moveFile(from, to) end,
         files_moved = function(moved) self:filesMoved(moved) end,
         uploads = function()
@@ -211,6 +220,39 @@ function Readwise:getSync()
             return list
         end,
     })
+end
+
+--- All EPUBs in KOReader's home folder, the device's storage and the download folder, with what
+-- KOReader knows about them.
+function Readwise:findEpubs()
+    local Device = require("device")
+    local realpath = require("ffi/util").realpath
+    local dirs = { self.lib:getDirectory(), G_reader_settings:readSetting("home_dir") }
+    if Device.home_dir and not Device:isDesktop() then table.insert(dirs, Device.home_dir) end
+    local list = Epubs.find(dirs, realpath)
+    self.lib:set("epub_info", Epubs.addInfo(list, self.lib:get("epub_info")))
+    local DocSettings = require("docsettings")
+    local read = {}
+    for __, item in ipairs(require("readhistory").hist or {}) do
+        if item.file then read[realpath(item.file) or item.file] = item.time end
+    end
+    local open = self.ui.document and realpath(self.ui.document.file)
+    for __, e in ipairs(list) do
+        e.open = e.file == open or nil
+        e.opened = DocSettings:hasSidecarFile(e.file) and true or nil
+        e.last_read = read[e.file]
+        if e.opened then
+            local ds = e.open and self.ui.doc_settings or DocSettings:open(e.file)
+            e.percent = ds:readSetting("percent_finished")
+            local notes = e.open and self.ui.annotation and self.ui.annotation.annotations
+                or ds:readSetting("annotations") or {}
+            e.highlights = 0
+            for ___, note in ipairs(notes) do
+                if note.drawer then e.highlights = e.highlights + 1 end
+            end
+        end
+    end
+    return list
 end
 
 --- Move a downloaded file together with KOReader's data for it (position, highlights, cover).
@@ -264,6 +306,64 @@ function Readwise:sortFewIntoFolders()
     end
 end
 
+Readwise.COVER_W, Readwise.COVER_H, Readwise.COVER_IMG_H = 480, 640, 360
+
+--- A font face at a size in cover pixels. Font sizes are scaled by screen DPI; undo that so
+-- covers look the same everywhere.
+local function coverFace(file, px)
+    local dpi = require("device").screen:scaleBySize(1000) / 1000
+    return require("ui/font"):getFace(file, math.max(1, math.floor(px / dpi + 0.5)))
+end
+
+--- "8 min", or "1 h 12 min".
+function Readwise.timeText(minutes)
+    if minutes < 60 then return T(_("%1 min"), minutes) end
+    local h, m = math.floor(minutes / 60), minutes % 60
+    return m == 0 and T(_("%1 h"), h) or T(_("%1 h %2 min"), h, m)
+end
+
+--- Draw the reading time on a cover, in the corner of its image area.
+function Readwise:drawTime(bb, minutes)
+    local Blitbuffer = require("ffi/blitbuffer")
+    local text = require("ui/widget/textwidget"):new{ text = Readwise.timeText(minutes),
+        face = coverFace("NotoSans-Bold.ttf", 34), fgcolor = Blitbuffer.COLOR_WHITE }
+    local size = text:getSize()
+    local w, h, border, margin = size.w + 28, size.h + 4, 3, 14
+    local x, y = Readwise.COVER_W - w - margin, Readwise.COVER_IMG_H - h - margin
+    bb:paintRect(x - border, y - border, w + 2 * border, h + 2 * border, Blitbuffer.COLOR_WHITE)
+    bb:paintRect(x, y, w, h, Blitbuffer.COLOR_BLACK)
+    text:paintTo(bb, x + 14, y + 2)
+    text:free()
+end
+
+--- Add the reading time to a cover drawn by an earlier version. A cover that isn't ours (its
+-- size isn't `ours_size`) is left alone.
+-- @return the file's new size, or nil
+function Readwise:stampCover(path, minutes, ours_size)
+    local cover = require("docsettings"):findCustomCoverFile(path)
+    if not cover or not cover:match("%.png$") or lfs.attributes(cover, "size") ~= ours_size then return nil end
+    local tmp = cover:gsub("[^/]*$", "") .. "readwise-cover.png"
+    local ok, written = pcall(function()
+        local bb = require("ui/renderimage"):renderImageFile(cover, false)
+        if not bb then return false end
+        local ours = bb:getWidth() == Readwise.COVER_W and bb:getHeight() == Readwise.COVER_H
+        if ours then
+            self:drawTime(bb, minutes)
+            bb:writePNG(tmp)
+        end
+        bb:free()
+        return ours and lfs.attributes(tmp, "mode") == "file"
+    end)
+    if not ok then logger.warn("Readwise: could not add the reading time to a cover", written) end
+    if not (ok and written and os.rename(tmp, cover)) then
+        os.remove(tmp)
+        return nil
+    end
+    Readwise.new_covers = Readwise.new_covers or {}
+    table.insert(Readwise.new_covers, path)
+    return lfs.attributes(cover, "size")
+end
+
 --- Draw a book-like cover: the image on top (cropped to fill), then the site name and
 -- the title. Grayscale on e-ink, color on color screens. Without image `data`, the top is a
 -- placeholder: a muted color picked from the site name, with its first letter.
@@ -273,13 +373,10 @@ function Readwise:drawCover(data, info, out_path)
     local RenderImage = require("ui/renderimage")
     local TextBoxWidget = require("ui/widget/textboxwidget")
     local TextWidget = require("ui/widget/textwidget")
-    local Font = require("ui/font")
     local Screen = require("device").screen
-    local W, H, IMG_H, PAD = 480, 640, 360, 22
+    local W, H, IMG_H, PAD = Readwise.COVER_W, Readwise.COVER_H, Readwise.COVER_IMG_H, 22
     local color = Screen.isColorEnabled and Screen:isColorEnabled()
-    -- Font sizes are scaled by screen DPI; undo that so covers look the same everywhere
-    local dpi = Screen:scaleBySize(1000) / 1000
-    local function face(file, px) return Font:getFace(file, math.max(1, math.floor(px / dpi + 0.5))) end
+    local face = coverFace
     local img
     if data then
         img = RenderImage:renderImageData(data, #data, false)
@@ -297,6 +394,7 @@ function Readwise:drawCover(data, info, out_path)
     else
         self:drawPlaceholder(bb, W, IMG_H, info, color, face)
     end
+    if info.minutes then self:drawTime(bb, info.minutes) end
     bb:paintRect(0, IMG_H, W, 3, Blitbuffer.COLOR_BLACK)
     local y = IMG_H + PAD
     local site = info.site or info.author
@@ -719,6 +817,10 @@ function Readwise:addToMainMenu(menu_items)
             callback = function() self:goToFolder() end,
         },
         {
+            text = _("Duplicate EPUBs"),
+            callback = function() self:showDuplicates() end,
+        },
+        {
             text = _("Check for updates"),
             keep_menu_open = true,
             callback = function() self:checkForUpdates() end,
@@ -962,10 +1064,17 @@ function Readwise:runSync()
     local lines = { T(_("Downloaded: %1"), stats.downloaded) }
     if (stats.images or 0) > 0 then table.insert(lines, T(_("Images added to: %1"), stats.images)) end
     if (stats.covers or 0) > 0 then table.insert(lines, T(_("Covers added: %1"), stats.covers)) end
+    if (stats.times or 0) > 0 then table.insert(lines, T(_("Reading time added to covers: %1"), stats.times)) end
     if stats.sent > 0 then table.insert(lines, T(_("Changes sent: %1"), stats.sent)) end
     if stats.removed > 0 then table.insert(lines, T(_("Removed (archived): %1"), stats.removed)) end
     if (stats.trimmed or 0) > 0 then
         table.insert(lines, T(_("Older unread copies removed: %1"), stats.trimmed))
+    end
+    if (stats.copies_removed or 0) > 0 then
+        table.insert(lines, T(_("Unopened duplicate EPUBs removed: %1"), stats.copies_removed))
+    end
+    if (stats.duplicates or 0) > 0 then
+        table.insert(lines, T(_("Books with more than one EPUB: %1 (see Readwise › Duplicate EPUBs)"), stats.duplicates))
     end
     if (stats.sorted or 0) > 0 then table.insert(lines, T(_("Moved to their location's folder: %1"), stats.sorted)) end
     if stats.failed > 0 then table.insert(lines, T(_("Failed: %1"), stats.failed)) end
@@ -1209,9 +1318,10 @@ function Readwise:showDocActions(entry, location, menu)
 end
 
 function Readwise:openEntry(entry, menu)
-    if Sync.fileExists(entry.file) then
+    local file = Sync.fileExists(entry.file) and entry.file or self:getSync():findCopy(entry)
+    if file then
         if menu then UIManager:close(menu) end
-        self:openFile(entry.file)
+        self:openFile(file)
         return
     end
     NetworkMgr:runWhenOnline(function()
@@ -1232,6 +1342,104 @@ function Readwise:openEntry(entry, menu)
         if menu then UIManager:close(menu) end
         self:openFile(path)
     end)
+end
+
+-- Duplicate EPUBs ---------------------------------------------------------
+
+--- What sets a copy of a book apart: where it is, how far you read, and its highlights.
+function Readwise:describeCopy(copy)
+    local parts = {}
+    if copy.open then table.insert(parts, _("open now")) end
+    if copy.opened then
+        table.insert(parts, T(_("read %1%"), math.floor((copy.percent or 0) * 100 + 0.5)))
+        if copy.last_read then table.insert(parts, os.date("%Y-%m-%d", copy.last_read)) end
+        if (copy.highlights or 0) > 0 then table.insert(parts, T(_("highlights: %1"), copy.highlights)) end
+    else
+        table.insert(parts, _("never opened"))
+    end
+    table.insert(parts, copy.id and _("downloaded from Readwise") or _("your own file"))
+    return copy.file .. "\n" .. table.concat(parts, " · ")
+end
+
+--- List the books with more than one EPUB; tap one to choose the copy to keep.
+function Readwise:showDuplicates()
+    local info = InfoMessage:new{ text = _("Looking for duplicate EPUBs…") }
+    UIManager:show(info)
+    UIManager:forceRePaint()
+    local groups = self:getSync():duplicateEpubs()
+    UIManager:close(info)
+    if #groups == 0 then
+        UIManager:show(InfoMessage:new{ text = _("No duplicates: there's only one copy of each EPUB on this device.") })
+        return
+    end
+    local items = {}
+    local menu
+    for __, group in ipairs(groups) do
+        table.insert(items, { text = group[1].title or group[1].file:match("[^/]+$"),
+            mandatory = T(_("%1 copies"), #group), group = group })
+    end
+    menu = Menu:new{
+        title = _("Duplicate EPUBs"),
+        subtitle = _("Tap a book to choose the copy to keep"),
+        item_table = items,
+        covers_fullscreen = true,
+        is_borderless = true,
+        is_popout = false,
+        onMenuSelect = function(_menu, item) self:chooseCopy(item.group, menu) end,
+    }
+    UIManager:show(menu)
+end
+
+function Readwise:chooseCopy(group, menu)
+    local lines, buttons = { group[1].title or "" }, {}
+    local dialog
+    for i, copy in ipairs(group) do
+        table.insert(lines, i .. ". " .. self:describeCopy(copy))
+        table.insert(buttons, {{
+            text = i == 1 and T(_("Keep %1 (suggested)"), i) or T(_("Keep %1"), i),
+            callback = function()
+                UIManager:close(dialog)
+                self:keepCopy(group, copy, menu)
+            end,
+        }})
+    end
+    table.insert(buttons, {{ text = _("Keep all"), callback = function() UIManager:close(dialog) end }})
+    dialog = ButtonDialog:new{ title = table.concat(lines, "\n\n"), buttons = buttons }
+    UIManager:show(dialog)
+end
+
+--- Delete the other copies, after asking.
+function Readwise:keepCopy(group, kept, menu)
+    local others, highlights = {}, 0
+    for __, copy in ipairs(group) do
+        if copy ~= kept then
+            if copy.open then
+                UIManager:show(InfoMessage:new{ text = _("The other copy is open. Close it first.") })
+                return
+            end
+            table.insert(others, copy)
+            highlights = highlights + (copy.highlights or 0)
+        end
+    end
+    local text = {}
+    for __, copy in ipairs(others) do table.insert(text, copy.file) end
+    text = T(_("Delete this from the device?\n\n%1\n\nIts reading position is deleted too. This can't be undone."), table.concat(text, "\n"))
+    if highlights > 0 then
+        text = text .. "\n\n" .. T(_("It has highlights that would be lost on this device: %1"), highlights)
+    end
+    UIManager:show(ConfirmBox:new{
+        text = text,
+        ok_text = _("Delete"),
+        ok_callback = function()
+            local sync = self:getSync()
+            for __, copy in ipairs(others) do sync:removeCopy(copy, kept) end
+            self.lib:flush()
+            self:updateCollections()
+            self:refreshFileManager()
+            if menu then UIManager:close(menu) end
+            self:showDuplicates()
+        end,
+    })
 end
 
 -- Moving documents --------------------------------------------------------
