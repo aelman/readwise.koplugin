@@ -807,7 +807,7 @@ function ReadwiseBooks:showMatches()
     end
     local links = state():readSetting("links") or {}
     local items = {}
-    for _, b in ipairs(books) do
+    for _i, b in ipairs(books) do
         local link = links[b.md5]
         local mandatory = not link and _("not matched") or link.skip and _("not synced") or "✓"
         table.insert(items, {
