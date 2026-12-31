@@ -190,6 +190,7 @@ check(up[2] == nil, "sync: currently reading book left alone")
 check(up[6] and up[6].status == "finished" and up[6].finished_reading_at == Sync.iso(T0 + 120),
     "sync: finished book moved to Finished")
 check(stats.shelved == 2, "sync: shelf changes counted")
+check(library[6].status == "finished" and sync.library == library, "sync: the new shelf is noted, for the finished books")
 fake.sessions, fake.updates = {}, {}
 stats = sync:run()
 check(stats.sessions == 0 and #fake.updates == 0, "sync: nothing sent twice, finished only once")
@@ -1031,15 +1032,15 @@ do
     local items = {}
     ui.readwisebooks:addToMainMenu(items) ui.readwise:addToMainMenu(items)
     local top = texts(items.readwise.sub_item_table)
-    check(items.readwisebooks == nil and items.readwise.text == "Readwise" and table.concat(top, "|", 1, 9)
-        == "Sync now|Sync articles only|Sync books only|Browse|Current document|Open Readwise folder|Match books|Duplicate EPUBs|Check for updates"
-        and top[10] == "Settings" and top[11]:find("^Books") and #top == 11, "menu: one for both")
-    local set = items.readwise.sub_item_table[10].sub_item_table
+    check(items.readwisebooks == nil and items.readwise.text == "Readwise" and table.concat(top, "|", 1, 10)
+        == "Sync now|Sync articles only|Sync books only|Browse|Current document|Open Readwise folder|Match books|Finished books|Duplicate EPUBs|Check for updates"
+        and top[11] == "Settings" and top[12]:find("^Books") and #top == 12, "menu: one for both")
+    local set = items.readwise.sub_item_table[11].sub_item_table
     check(table.concat(texts(set), "|") == "Access token (set)|Test connection|Articles|Books" and #set[3].sub_item_table >= 9
-        and texts(set[3].sub_item_table)[1] == "Locations to download" and #set[4].sub_item_table == 6, "menu: settings of both")
+        and texts(set[3].sub_item_table)[1] == "Locations to download" and #set[4].sub_item_table == 7, "menu: settings of both")
     local only = {}
     setmetatable({ ui = {} }, { __index = Books }):addToMainMenu(only)
-    check(only.readwisebooks.text == "Books to Readwise" and #only.readwisebooks.sub_item_table == 4, "menu: only Books to Readwise")
+    check(only.readwisebooks.text == "Books to Readwise" and #only.readwisebooks.sub_item_table == 5, "menu: only Books to Readwise")
     only = {}
     setmetatable({ ui = {}, lib = ui.readwise.lib }, { __index = Reader }):addToMainMenu(only)
     check(only.readwise.text == "Readwise Reader" and #only.readwise.sub_item_table == 7, "menu: only Readwise Reader")
@@ -1173,6 +1174,70 @@ do
     check(ready == 1 and store2:readSetting("send_highlights") == true, "highlights: Yes goes on with the sync")
     sdb:close()
     w:close(); db:close()
+end
+
+-- finished books on this device
+do
+    local Finished = require("booksfinished")
+    local function book(file, title, md5) return { file = file, title = title, authors = "Ann Writer", isbns = {}, md5 = md5 } end
+    local lib = {
+        { id = 1, title = "Done", author = "Ann Writer", status = "finished", product = {} },
+        { id = 2, title = "Reading", author = "Ann Writer", status = "currently_reading", product = {} },
+        { id = 3, title = "Saga: Volume One", author = "Ann Writer", status = "finished", product = {} },
+        { id = 4, title = "Other Name", author = "X", status = "finished", product = { isbn = "9780306406157" } },
+        { id = 5, title = "Stopped", author = "Ann Writer", status = "did_not_finish", product = {} },
+        { id = 6, title = "Done", author = "Someone Else", status = "currently_reading", product = {} },
+    }
+    local books = { book("/b/done", "Done"), book("/b/reading", "Reading"), book("/b/two", "Saga: Volume Two"),
+        book("/b/linked", "Own Title", "m1"), book("/b/skipped", "Done", "m2"), book("/b/stopped", "Stopped"),
+        book("/b/chosen", "Done", "m3"), { file = "/b/isbn", title = "Zzz", isbns = { "9780306406157" } }, { file = "/b/none" } }
+    local links = { m1 = { book_id = 3 }, m2 = { skip = true }, m3 = { book_id = 2 } }
+    local found, names = Finished.find(books, lib, links), {}
+    for file in pairs(found) do table.insert(names, file) end
+    table.sort(names)
+    check(table.concat(names, " ") == "/b/done /b/isbn /b/linked", "finished: by match, title and author, or ISBN (" .. table.concat(names, " ") .. ")")
+
+    local st = store()
+    st:saveSetting("links", links)
+    local files, covers, open, drawn = {}, {}, nil, 0
+    for _, b in ipairs(books) do files[b.file] = true end
+    local ops = {
+        exists = function(f) return files[f] == true end, is_open = function(f) return f == open end,
+        cover = function(f) return covers[f] end, uncover = function(f) covers[f] = nil end,
+        draw = function(f) drawn = drawn + 1 if f == "/b/isbn" then return nil end covers[f] = 1000 + drawn return covers[f] end,
+    }
+    local on = { banners = true }
+    covers["/b/linked"] = 55 -- chosen by the user
+    open = "/b/done"
+    local r = Finished.update(st, lib, books, ops, on)
+    check(#r.drawn == 0 and #Finished.list(st, ops.exists) == 3, "finished: listed; the open book and your own cover are left alone")
+    open = nil
+    r = Finished.update(st, lib, books, ops, on)
+    check(#r.drawn == 1 and r.drawn[1] == "/b/done" and covers["/b/linked"] == 55, "finished: banner once it's closed")
+    local before = drawn
+    r = Finished.update(st, lib, books, ops, on)
+    check(#r.drawn == 0 and drawn == before, "finished: drawn once, failures not tried forever")
+    -- a quiet sync that doesn't look at every book
+    Finished.update(st, lib, {}, ops, on)
+    check(#Finished.list(st, ops.exists) == 3 and covers["/b/done"], "finished: books not looked at are kept")
+    -- moved to another folder with its cover
+    files["/b/done"], files["/c/done"], covers["/c/done"], covers["/b/done"] = nil, true, covers["/b/done"], nil
+    books[1].file = "/c/done"
+    r = Finished.update(st, lib, books, ops, on)
+    check(#r.drawn == 0 and st.data.finished["/c/done"].cover == covers["/c/done"] and not st.data.finished["/b/done"], "finished: known after moving")
+    -- reading it again
+    lib[1].status = "currently_reading"
+    r = Finished.update(st, lib, {}, ops, on)
+    check(#r.removed == 1 and not covers["/c/done"] and not st.data.finished["/c/done"], "finished: banner removed when it's not finished any more")
+    lib[1].status = "finished"
+    Finished.update(st, lib, books, ops, on)
+    covers["/c/done"] = 7 -- replaced by the user
+    r = Finished.update(st, lib, books, ops, { banners = false })
+    check(#r.removed == 0 and covers["/c/done"] == 7, "finished: turning banners off leaves a cover you chose since")
+    covers["/c/done"], files["/c/done2"] = nil, true
+    table.insert(books, book("/c/done2", "Done"))
+    r = Finished.update(st, lib, books, ops, { banners = true, limit = 1 })
+    check(#r.drawn == 1, "finished: at most the given number of covers")
 end
 
 print(failed == 0 and "ALL PASSED" or (failed .. " FAILED"))

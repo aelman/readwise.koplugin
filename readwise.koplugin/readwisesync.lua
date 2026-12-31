@@ -338,7 +338,7 @@ function Sync:downloadUnfinishedEpubs(stats, progress)
                 -- Readwise has no file for some; the shelves are only looked up when there's
                 -- something to download
                 local wanted = not missing
-                    or type(doc.raw_source_url) == "string" and not self:isFinishedBook(entry)
+                    or not self:isCleared(entry) and type(doc.raw_source_url) == "string" and not self:isFinishedBook(entry)
                 if wanted then
                     listed = listed + 1
                     keep[doc.id] = true
@@ -456,6 +456,11 @@ function Sync:removeLocal(entry)
         self.delete_file(entry.file)
         Images.remove(dirName(entry.file), entry.id)
     end
+    self:forgetFile(entry)
+end
+
+--- Note that a document's local file is gone.
+function Sync:forgetFile(entry)
     entry.file = nil
     entry.images = nil
     -- the cover lives with KOReader's data for the file, which is deleted with it
@@ -551,12 +556,35 @@ function Sync:fixFontSizes()
     return n
 end
 
+--- Is this a finished book whose file you removed from the device (with Finished books in the
+-- Books to Readwise plugin)? It's only downloaded again when you ask for it.
+function Sync:isCleared(entry)
+    if entry.category ~= "epub" and entry.category ~= "pdf" then return false end
+    local book = { title = entry.title, authors = entry.author }
+    for _, cleared in ipairs(self.lib:get("cleared_books") or {}) do
+        if cleared.id == entry.id or Epubs.sameBook(book, cleared) then return true end
+    end
+    return false
+end
+
+--- You asked for this document: it isn't cleared any more.
+function Sync:uncleared(entry)
+    local left = {}
+    for _, cleared in ipairs(self.lib:get("cleared_books") or {}) do
+        if cleared.id ~= entry.id and not Epubs.sameBook({ title = entry.title, authors = entry.author }, cleared) then
+            table.insert(left, cleared)
+        end
+    end
+    self.lib:set("cleared_books", left)
+end
+
 --- Download one document by id (fetching content from the API).
 function Sync:downloadDocument(id)
     local ok, doc = self.api:getDocument(id)
     if not ok then return nil, doc end
     local entry = self.lib:upsertFromApi(doc)
     local path, err = self:writeDocument(entry, doc)
+    if path and self:isCleared(entry) then self:uncleared(entry) end
     if path and self:needsCover(entry) then self:fetchCover(entry) end
     self.lib:flush()
     return path, err
@@ -932,6 +960,8 @@ function Sync:syncAll(progress)
                         local entry = self.lib:upsertFromApi(doc)
                         if not fileExists(entry.file) and self:findCopy(entry) then
                             logger.dbg("Readwise: already on this device, not downloaded", entry.id)
+                        elseif not fileExists(entry.file) and self:isCleared(entry) then
+                            logger.dbg("Readwise: finished and removed from this device, not downloaded", entry.id)
                         elseif not fileExists(entry.file) then
                             count = count + 1
                             if progress(string.format("%s: downloading %d\n%s", name, count, entry.title)) == false then

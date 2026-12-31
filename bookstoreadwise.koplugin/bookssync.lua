@@ -19,6 +19,7 @@ State (a LuaSettings-like store with readSetting/saveSetting/flush):
   highlights = { [md5] = { [key] = note or "" if it's in the book's Reader document, or true if
             it was sent as a separate highlight } } highlights sent (see highlightKey)
   reader_docs = { [md5] = id } the book's file in Readwise Reader
+  finished = books on this device that are finished in Readwise (see booksfinished.lua)
   file_positions = { [md5] = position } last one dealt with for that file (see syncFilePosition)
 
 @module readwisebooks.sync
@@ -430,8 +431,9 @@ function Sync:syncLinked(b, lb, stats, shelf_updates, progress)
     return true
 end
 
---- @return true, or nil and an error
-function Sync:applyShelves(shelf_updates, stats)
+--- @param by_id optional { [id] = library book }, to note the new shelves in
+-- @return true, or nil and an error
+function Sync:applyShelves(shelf_updates, stats, by_id)
     local shelved = self:get("shelved")
     if #shelf_updates > 0 then
         local md5s = {}
@@ -441,6 +443,8 @@ function Sync:applyShelves(shelf_updates, stats)
             if r.status == "updated" then
                 stats.shelved = stats.shelved + 1
                 if md5s[i] then shelved[md5s[i]] = "finished" end
+                local lb = by_id and by_id[shelf_updates[i].id]
+                if lb then lb.status = shelf_updates[i].status end
             end
         end
         if not up_ok then return nil, res end
@@ -1077,6 +1081,7 @@ function Sync:run(progress)
     if progress("Reading your Readwise Books library…") == false then return nil, "aborted" end
     local ok, library = self.api:listBooks()
     if not ok then return nil, library end
+    self.library = library -- (also for looking up finished books afterwards)
     local by_id = {}
     for _, lb in ipairs(library) do by_id[lb.id] = lb end
 
@@ -1145,7 +1150,7 @@ function Sync:run(progress)
             if self.future[b.md5] then table.insert(stats.future, b.title) end
         end
     end
-    local up_ok, up_err = self:applyShelves(shelf_updates, stats)
+    local up_ok, up_err = self:applyShelves(shelf_updates, stats, by_id)
     if not up_ok then return nil, up_err end
     if self:sendHighlights(stats, progress) == false then return nil, "aborted" end
     self.state:saveSetting("last_sync", self.now)

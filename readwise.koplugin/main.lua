@@ -974,6 +974,7 @@ function Readwise:addBooksToMenu(items, books)
         if item.part == "settings" then settings = item end
     end
     table.insert(items, at + 1, parts.match)
+    if parts.finished then table.insert(items, at + 2, parts.finished) end
     table.insert(items, parts.last_sync)
     local all = settings.sub_item_table
     settings.sub_item_table = {
@@ -1446,6 +1447,56 @@ function Readwise:keepCopy(group, kept, menu)
             self:showDuplicates()
         end,
     })
+end
+
+-- Finished books (used by the Books to Readwise plugin) --------------------
+
+--- The books on this device: all EPUBs, and the PDFs this plugin downloaded.
+-- @return list of { file, title, authors, from_reader }
+function Readwise:bookFiles()
+    local realpath = require("ffi/util").realpath
+    local out, entries = {}, {}
+    for __, entry in pairs(self.lib:allDocs()) do
+        if (entry.category == "epub" or entry.category == "pdf") and Sync.fileExists(entry.file) then
+            local file = realpath(entry.file) or entry.file
+            entries[file] = true
+            table.insert(out, { file = file, title = entry.title, authors = entry.author, from_reader = true })
+        end
+    end
+    for __, e in ipairs(self:findEpubs()) do
+        if not entries[e.file] then table.insert(out, { file = e.file, title = e.title, authors = e.authors }) end
+    end
+    return out
+end
+
+--- The document this file was downloaded for, or nil.
+function Readwise:entryOf(file)
+    local realpath = require("ffi/util").realpath
+    for __, entry in pairs(self.lib:allDocs()) do
+        if entry.file and (entry.file == file or realpath(entry.file) == file) then return entry end
+    end
+    return nil
+end
+
+--- A finished book's file was deleted at your request: syncs don't download it again.
+-- @param book { title, authors, book_id = its id in Readwise Books }
+-- @param entry its document, if this plugin downloaded it
+function Readwise:bookCleared(book, entry)
+    local cleared = self.lib:get("cleared_books") or {}
+    table.insert(cleared, { title = entry and entry.title or book.title, authors = entry and entry.author or book.authors,
+        id = entry and entry.id, book_id = book.book_id })
+    if entry then self:getSync():forgetFile(entry) end
+    self.lib:set("cleared_books", cleared)
+end
+
+--- Books that aren't finished any more may be downloaded again.
+-- @param finished { [id in Readwise Books] = true }
+function Readwise:keepCleared(finished)
+    local cleared, left = self.lib:get("cleared_books") or {}, {}
+    for __, book in ipairs(cleared) do
+        if finished[book.book_id] then table.insert(left, book) end
+    end
+    if #left < #cleared then self.lib:set("cleared_books", left) end
 end
 
 -- Moving documents --------------------------------------------------------
