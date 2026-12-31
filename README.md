@@ -122,7 +122,7 @@ AI, no politics = (tag:ai OR tag:"machine learning") AND tag__not:politics
 - Images: at most 60 images and 10 MB per article, 3 MB per image, and 4.5 megapixels per image, so the Kindle can open them. Icons and tracking pixels are skipped. Images that can't be downloaded are left out.
 - Collections can't mirror Reader's Home screen sections: the Readwise API doesn't expose saved views or the Home screen layout. Tags are the closest thing, so if a Home section is based on a tag, its "#tag" collection holds the same documents.
 - Readwise tags are case-sensitive, so "AI" and "ai" become two collections.
-- Reader's position is looked up when you open a document (with Wi-Fi off, the position from the last sync is used) and after the Kindle wakes up or reconnects with a document open. The plugin doesn't turn Wi-Fi on itself: after waking, it looks for a connection for about a minute, so the question can appear a little after you start reading. Each new position is offered once.
+- Reader's position is looked up when you open a document (with Wi-Fi off, the position from the last sync is used) and after the Kindle wakes up or reconnects with a document open. The plugin doesn't turn Wi-Fi on itself: after waking, it looks for a connection for about a minute, so the question can appear a little after you start reading. Each new position is offered once, if it's more than about two pages from where you are (in short documents, more than 2%).
 - When the Kindle goes to sleep with Wi-Fi on, your position is sent only if Reader's hasn't changed in the meantime. If it has, you're asked after waking, before anything is sent.
 - If you close a document while offline, its position is sent at the next sync and replaces Reader's, even if you read on elsewhere in the meantime.
 - Readwise doesn't accept progress for PDFs, so PDF progress stays on the device.
@@ -137,7 +137,7 @@ AI, no politics = (tag:ai OR tag:"machine learning") AND tag__not:politics
 
 It works with the books you open in KOReader: EPUB, PDF, MOBI/AZW3 without DRM, and so on. KOReader can't open Kindle Store books (they're DRM-protected), so reading in Amazon's own reader isn't covered here. Readwise Books can import that from Kindle itself. From the Readwise Reader plugin's `Readwise` folder, **EPUBs** count as books: one that isn't in your Readwise Books library yet is added to it (Currently reading, started when you first opened it), and its reading is sent. **PDFs** there are synced only if they're already in your Readwise Books library, since many are papers or reports rather than books. Articles are always left out. Readwise doesn't pass Reader progress on to Readwise Books, so nothing is counted twice.
 
-It also picks up your place from elsewhere: if you've read on in the Readwise Books app or on another device, it asks whether to go to that position when you open the book, and when the Kindle wakes up with it open. This works for books matched to one in your Readwise Books library, with Wi-Fi on. For documents from the `Readwise` folder, the Readwise Reader plugin asks instead.
+It also picks up your place from elsewhere: if you've read on in the Readwise Books app or on another device, it asks whether to go to that position when you open the book, and when the Kindle wakes up with it open. This works for books matched to one in your Readwise Books library, with Wi-Fi on. For documents the Readwise Reader plugin downloaded, that plugin asks instead.
 
 **Needs:** KOReader's **Reading statistics** plugin turned on (it is by default), since that's where the reading times come from, and a Readwise account with Readwise Books.
 
@@ -170,6 +170,7 @@ Notes:
 
 - A session is a stretch of reading without a break of 15 minutes or more. Sessions shorter than a minute are left out. A session ends where you picked up next time (or, for the latest one, where the book is open now), so a quick look at the notes or the last page doesn't count as progress.
 - Going to a position from Readwise doesn't count as reading progress.
+- If you've read further on another device, a page or two left open here doesn't replace that position: the time is sent with your next reading of the book on this device.
 - If the book's EPUB is in your Readwise account, its position there is updated too, so the Readwise apps open the book where you are in KOReader. The file is found by its title the first time you use **Sync now**; if two files have the same title, neither is changed. If you've read further in Readwise Reader, its position is left alone. **Sync now** also checks that the position is still there. An app that was already running may keep the old place until you close it completely and reopen it.
 - Reading is sent when the Kindle goes to sleep, so a long read with the Kindle asleep in between shows up as several sessions.
 - If the connection drops while sessions are being sent, the plugin checks which ones Readwise recorded before sending again, so none are counted twice.

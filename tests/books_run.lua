@@ -370,6 +370,60 @@ check(ps and ps.sessions == 1 and #fake.sessions == 2 and fake.sessions[1].start
 check(pst.data.unsure.pos == nil and #sync:pending(pb) == 0, "lost answer: settled")
 w:close(); db:close()
 
+-- a chapter read on another device, while this one has an old page open
+do
+    dbpath = tmp .. "/longbook.sqlite3"
+    os.remove(dbpath)
+    w = SQ3.open(dbpath)
+    w:exec([[CREATE TABLE book (id integer PRIMARY KEY, title text, authors text, pages integer, md5 text, last_open integer);
+      CREATE TABLE page_stat_data (id_book integer, page integer, start_time integer, duration integer, total_pages integer);
+      INSERT INTO book VALUES (1, 'Long Book', 'Ann Writer', 1336, 'long', 1);]])
+    addRows(1, { {385, 0, 120, 1336} })
+    db = Stats.open(dbpath)
+    local lst = store()
+    lst:saveSetting("since", 0)
+    lst:saveSetting("positions", { long = 0.2882 })
+    local file = { md5 = "long", file = "/b/long.epub", title = "Long Book", isbns = {}, percent = 0.28817 }
+    local lsync = Sync:new{ api = fake, state = lst, db = db, device = device, local_books = { file }, now = T0 + 500 }
+    local list = fake.listSessions
+    fake.listSessions = function() return true, {} end
+    local function send(lb)
+        fake.sessions = {}
+        lsync.recorded = {}
+        local res = lsync:sendBook(lsync:books()[1], lb)
+        return res and #fake.sessions
+    end
+    local book = lsync:books()[1]
+    local long = { id = 2, title = "Long Book", status = "currently_reading", progress = 0.3011 }
+    check(book.pages == 1336 and lsync:movedElsewhere(book, long), "long book: a chapter read elsewhere is noticed")
+    check(send(long) == 0 and lst.data.positions.long == 0.2882 and lst.data.sent.long == nil,
+        "long book: an old page left open waits, and isn't lost")
+    check(lsync:newerPosition(book, long, 0.28817) == 0.3011, "long book: asks about it")
+    -- "Go", then sleep before a page was read there
+    lsync:addJump("long", 0.28817)
+    file.percent = 0.3009
+    check(send(long) == 0, "long book: after going there, the old page still waits")
+    addRows(1, { {403, 600, 90, 1336} })
+    lsync.now, file.percent = T0 + 700, 0.3016
+    check(send(long) == 2 and fake.sessions[1].percent_at_end == 0.2882 and fake.sessions[2].percent_at_end == 0.3016
+        and lst.data.positions.long == 0.3016, "long book: it's sent with the next reading, new place last")
+    -- "Stay here": the position there is known, so reading here counts
+    long.progress = 0.35
+    check(lsync:newerPosition(book, long, 0.3016) == 0.35, "long book: asks about the next one")
+    addRows(1, { {404, 5000, 90, 1336} })
+    lsync.now, file.percent = T0 + 5100, 0.3024
+    check(send(long) == 1, "long book: after staying, reading here is sent")
+    -- real reading, further back
+    long.progress = 0.4
+    addRows(1, { {405, 9000, 60, 1336}, {406, 9060, 60, 1336}, {407, 9120, 60, 1336}, {408, 9180, 60, 1336}, {409, 9240, 60, 1336} })
+    lsync.now, file.percent = T0 + 9400, 409 / 1336
+    check(send(long) == 1, "long book: several pages read here don't wait")
+    long.progress = nil
+    check(not lsync:mustWait(book, long, lsync:pending(book)), "long book: no position in Readwise, nothing to protect")
+    fake.listSessions = list
+    w:close(); db:close()
+end
+
 -- other devices, refused sessions and wrong clocks
 do
     check(Sync.fromIso("2024-02-29T12:34:56Z") == 1709210096 and Sync.fromIso(Sync.iso(T0) .. "") == T0

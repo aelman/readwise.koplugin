@@ -641,6 +641,20 @@ check(sync:sendPosition(p, 0.4) == true and p.progress_base == 0.5 and lib:queue
 check(#lib:queue() == 1 and lib:queue()[1].fields.location == "later", "sleep: other changes stay queued")
 check(sync:sendPosition(p, 0.5) == false, "sleep: nothing new, nothing sent")
 lib:setQueue({})
+-- a chapter in a long book is under 2% of it
+p.progress_base, p.reading_progress = 0.2882, 0.2882
+check(sync:newerPosition(p, 0.28817, 0.3011, 1336) == 0.3011, "long book: asks about a chapter read elsewhere")
+check(sync:newerPosition(p, 0.28817, 0.3011, 1336) == nil, "long book: asks once")
+p.progress_base = 0.2882
+check(sync:newerPosition(p, 0.28817, 0.2889, 1336) == nil and sync:newerPosition(p, 0.28817, 0.2896, 1336) == nil,
+    "long book: a page or two isn't asked about")
+check(sync:newerPosition(p, 0.28817, 0.2905, 1336) == 0.2905, "long book: small steps elsewhere add up")
+p.progress_base = 0.2882
+lib:queueUpdate(p.id, { reading_progress = 0.2890 })
+check(sync:sendPosition(p, 0.2915, 1336) == false, "long book: a few pages read elsewhere aren't replaced at sleep")
+lib:setQueue({})
+p.progress_base = 0.4
+check(sync:newerPosition(p, 0.4, 0.415, 20) == nil, "short document: still 2%")
 p.progress_base = nil
 check(sync:newerPosition(p, 0.2, 0.6) == 0.6, "position: first check after an upgrade asks if different")
 lib:removeDoc(p.id)
