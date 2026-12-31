@@ -673,18 +673,21 @@ end
 --- Compare the open book with Readwise Books, and send its new reading.
 -- @param when "open": only ask about a newer position; "wake": send, then ask;
 --   "sleep": send, unless the position changed elsewhere (then you're asked after waking)
+-- @return false if Readwise Books couldn't be asked, so it's worth trying again
 function ReadwiseBooks:checkBook(when)
     local md5, link = self:openLink()
-    if not md5 or self.asking or self.syncing or not self:token() or not isOnline() then return end
+    if not md5 or self.asking or self.syncing or not self:token() then return true end
+    if not isOnline() then return false end
     local readers = self:readerPluginAsks()
     local ask = when ~= "sleep" and not (readers and self.ui.readwise.asking)
     local send = when ~= "open" and autoSend()
-    if not ask and not send then return end
+    if not ask and not send then return true end
     if send or when == "open" then self:flushStats() end
 
     local db = Stats.open(DataStorage:getSettingsDir() .. "/statistics.sqlite3")
     local file = self:openFile()
     local remote, percent
+    local looked = true
     local ok, err = pcall(function()
         local sync = Sync:new{
             api = API:new(self:token(), true), state = state(), db = db, device = deviceInfo(),
@@ -695,6 +698,7 @@ function ReadwiseBooks:checkBook(when)
         local here = book or { md5 = md5 }
         here.pages = self:pageCount() or here.pages
         local got, lb = sync.api:getBook(link.book_id)
+        looked = got
         if not got or not lb or lb.status == "deleted" then return end
         self.last_check = os.time()
         percent = self:currentPercent()
@@ -702,6 +706,9 @@ function ReadwiseBooks:checkBook(when)
         local base = sync:get("positions")[md5]
         if ask then remote = sync:newerPosition(here, lb, percent) end
         if readers and remote and remote < percent then remote = nil end
+        -- (KOReader's log then shows why you were asked, or weren't)
+        logger.info("Readwise Books:", when, "position there", tostring(lb.progress), "known", tostring(base), "here", tostring(percent),
+            "pages", tostring(here.pages), remote and "asking" or "not asking")
         if remote and not self:isOnScreen(remote) then
             -- it counts as known only once you've answered: if the book closes or KOReader stops
             -- before that, an old page here doesn't replace it, and you're asked again
@@ -717,6 +724,7 @@ function ReadwiseBooks:checkBook(when)
     if db then db:close() end
     if not ok then logger.warn("Readwise Books: checking the open book failed", err) end
     if ok and remote and not self:isOnScreen(remote) then self:askPosition(file, remote, percent) end
+    return looked
 end
 
 --- The open book, when it has highlights that weren't sent yet.
@@ -765,8 +773,9 @@ function ReadwiseBooks:askPosition(file, remote, percent)
         ok_text = _("Go"),
         cancel_text = _("Stay here"),
         ok_callback = function()
-            answered()
+            self.asking = nil
             if self:openFile() ~= file then return end
+            answered()
             self:onReadwiseJump(self:currentPercent())
             self:goToPosition(remote)
         end,
@@ -815,7 +824,8 @@ function ReadwiseBooks:checkWhenOnline(try)
         if not isOnline() or (self:readerPluginAsks() and self.ui.readwise.wake_check) then
             return self:checkWhenOnline(try + 1)
         end
-        self:checkBook("wake")
+        -- Wi-Fi can drop again for a few seconds just after waking
+        if not self:checkBook("wake") then return self:checkWhenOnline(try + 1) end
         self:sendOpenHighlights()
     end
     UIManager:scheduleIn(WAKE_WAITS[try], self.wake_check)
@@ -823,7 +833,11 @@ end
 
 function ReadwiseBooks:onReaderReady()
     -- let the page show first, and the Readwise Reader plugin look; the check can take a moment
-    if self:openLink() then UIManager:scheduleIn(2, function() self:checkBook("open") end) end
+    if self:openLink() then
+        UIManager:scheduleIn(2, function()
+            if not self:checkBook("open") then self:checkWhenOnline(1) end
+        end)
+    end
     self:checkUploadLater(UPLOAD_FIRST_CHECK)
 end
 

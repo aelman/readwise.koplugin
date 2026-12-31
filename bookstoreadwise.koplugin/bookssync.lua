@@ -465,6 +465,20 @@ function Sync.placeGap(pages)
     return math.min(0.02, math.max(0.0005, 2.5 / pages))
 end
 
+--- Is `remote` far enough from where you are to ask about it? One page further on is enough;
+-- further back, it takes more than two, as turning back a page to look isn't reading.
+function Sync.worthAsking(remote, percent, pages)
+    if remote < percent then return percent - remote >= Sync.placeGap(pages) end
+    local page = pages and pages > 0 and 0.98 / pages or 0.02 -- (positions are rounded)
+    return remote - percent >= math.min(0.02, math.max(0.0005, page))
+end
+
+--- The smallest change (0-1) that isn't rounding: half a page, or 0.5% in a short document.
+function Sync.turnGap(pages)
+    if not pages or pages < 1 then return 0.005 end
+    return math.min(0.005, math.max(0.0002, 0.5 / pages))
+end
+
 --- Readwise Books' position in a book, if it changed somewhere else since this device last
 -- knew it (state `positions`), so each new position is reported once.
 -- @param lb the library book, just fetched
@@ -474,27 +488,26 @@ function Sync:newerPosition(b, lb, percent)
     local remote = lb.progress
     if type(remote) ~= "number" then return nil end
     local positions = self:get("positions")
-    local base, gap = positions[b.md5], Sync.placeGap(b.pages)
+    local base = positions[b.md5]
     -- (the old one is kept then, so that several small steps add up to a change)
-    local unchanged = base and math.abs(remote - base) < math.min(0.005, gap)
+    local unchanged = base and math.abs(remote - base) < Sync.turnGap(b.pages)
     if unchanged then return nil end
     positions[b.md5] = remote
     local stay = self:get("stay")[b.md5]
     self:get("stay")[b.md5] = nil
     self.state:flush()
-    if stay and math.abs(remote - stay) < gap then return nil end
+    if stay and math.abs(remote - stay) < Sync.placeGap(b.pages) then return nil end
     -- not started, or finished: no place to go to
     if remote <= 0.01 or remote >= 0.99 or not percent then return nil end
     -- never compared before: reading here that wasn't sent yet is probably newer
     if not base and #self:pending(b) > 0 then return nil end
-    if math.abs(remote - percent) < gap then return nil end
-    return remote
+    return Sync.worthAsking(remote, percent, b.pages) and remote or nil
 end
 
 --- True if Readwise Books' position changed somewhere else (without marking it as known).
 function Sync:movedElsewhere(b, lb)
     local base = self:get("positions")[b.md5]
-    return base ~= nil and type(lb.progress) == "number" and math.abs(lb.progress - base) >= math.min(0.005, Sync.placeGap(b.pages))
+    return base ~= nil and type(lb.progress) == "number" and math.abs(lb.progress - base) >= Sync.turnGap(b.pages)
 end
 
 --- Should these sessions wait? Readwise takes the end of the last one as your place in the
@@ -513,7 +526,8 @@ function Sync:mustWait(b, lb, sessions)
     local gap = Sync.placeGap(b.pages)
     -- (a session starts at the end of the page before)
     local page = b.pages and b.pages > 0 and 1 / b.pages or 0
-    return ended <= lb.progress - gap and ended - (sessions[1].percent_at_start or ended) <= gap + page
+    return lb.progress > ended and Sync.worthAsking(lb.progress, ended, b.pages)
+        and ended - (sessions[1].percent_at_start or ended) <= gap + page
 end
 
 -- (unlike Match.normTitle this keeps subtitles, which can be all that tells volumes apart)
@@ -596,7 +610,7 @@ end
 function Sync:isLatestHere(b, lb)
     if type(lb.progress) ~= "number" or lb.progress <= 0.01 then return true end
     local base = self:get("positions")[b.md5]
-    return base ~= nil and math.abs(lb.progress - base) < math.min(0.005, Sync.placeGap(b.pages))
+    return base ~= nil and math.abs(lb.progress - base) < Sync.turnGap(b.pages)
 end
 
 --- Send one linked book's sessions and shelf change.

@@ -399,6 +399,16 @@ do
     check(send(long) == 0 and lst.data.positions.long == 0.2882 and lst.data.sent.long == nil,
         "long book: an old page left open waits, and isn't lost")
     check(lsync:newerPosition(book, long, 0.28817) == 0.3011, "long book: asks about it")
+    do
+        local d = store()
+        local near = Sync:new{ api = fake, state = d, db = db, device = device, local_books = { file }, now = T0 + 500 }
+        local there = { id = 2, progress = 0.3049 }
+        near:get("positions").long = 0.3031
+        check(near:movedElsewhere(book, there) and near:newerPosition(book, there, 0.303144) == 0.3049,
+            "long book: 2.3 pages between two Kindles is asked about")
+        near:get("positions").long = 0.3031
+        check(near:newerPosition(book, { id = 2, progress = 0.3033 }, 0.303144) == nil, "long book: less than a page isn't")
+    end
     -- "Go", then sleep before a page was read there
     lsync:addJump("long", 0.28817)
     file.percent = 0.3009

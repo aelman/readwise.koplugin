@@ -651,14 +651,18 @@ p.progress_base, p.reading_progress = 0.2882, 0.2882
 check(sync:newerPosition(p, 0.28817, 0.3011, 1336) == 0.3011, "long book: asks about a chapter read elsewhere")
 check(sync:newerPosition(p, 0.28817, 0.3011, 1336) == nil, "long book: asks once")
 p.progress_base = 0.2882
-check(sync:newerPosition(p, 0.28817, 0.2889, 1336) == nil and sync:newerPosition(p, 0.28817, 0.2896, 1336) == nil,
-    "long book: a page or two isn't asked about")
-check(sync:newerPosition(p, 0.28817, 0.2905, 1336) == 0.2905, "long book: small steps elsewhere add up")
+check(sync:newerPosition(p, 0.28817, 0.2885, 1336) == nil, "long book: less than a page isn't asked about")
+check(sync:newerPosition(p, 0.28817, 0.2890, 1336) == 0.2890, "long book: one page further on is asked about")
+p.progress_base = 0.2882
+check(sync:newerPosition(p, 0.28817, 0.2868, 1336) == nil and sync:newerPosition(p, 0.28817, 0.2855, 1336) == 0.2855,
+    "long book: turned back a page or two isn't asked about, more is")
+p.progress_base = 0.3031
+check(sync:newerPosition(p, 0.303144, 0.3049, 1336) == 0.3049, "long book: 2.3 pages between two Kindles is asked about")
 p.progress_base = 0.2882
 lib:queueUpdate(p.id, { reading_progress = 0.2890 })
 check(sync:sendPosition(p, 0.2915, 1336) == false, "long book: a few pages read elsewhere aren't replaced at sleep")
 lib:setQueue({})
-check(Sync.turnGap(1571) < 1 / 1571 and Sync.turnGap(1571) > 0.0001 and Sync.turnGap(20) == 0.005 and Sync.turnGap(nil) == 0.005,
+check(Sync.turnGap(1571) < 1 / 1571 and Sync.turnGap(1571) > 0.0002 and Sync.turnGap(20) == 0.005 and Sync.turnGap(nil) == 0.005,
     "long book: one page turned counts as moving")
 -- closing sends the position, unless someone read further on elsewhere
 p.progress_base = 0.2882

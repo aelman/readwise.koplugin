@@ -633,11 +633,19 @@ function Sync.placeGap(pages)
     return math.min(0.02, math.max(0.0005, 2.5 / pages))
 end
 
---- The smallest move (0-1) that counts as turning a page: half a page, or 0.5% in a short
--- document.
+--- Is `remote` far enough from where you are to ask about it? One page further on is enough;
+-- further back, it takes more than two, as turning back a page to look isn't reading.
+function Sync.worthAsking(remote, percent, pages)
+    if remote < percent then return percent - remote >= Sync.placeGap(pages) end
+    local page = pages and pages > 0 and 0.98 / pages or 0.02 -- (positions are rounded)
+    return remote - percent >= math.min(0.02, math.max(0.0005, page))
+end
+
+--- The smallest move (0-1) that counts as turning a page, or as a change of position: half a
+-- page, or 0.5% in a short document.
 function Sync.turnGap(pages)
     if not pages or pages < 1 then return 0.005 end
-    return math.min(0.005, math.max(0.0001, 0.5 / pages))
+    return math.min(0.005, math.max(0.0002, 0.5 / pages))
 end
 
 --- Reader's position, if it changed somewhere else since this device last knew it.
@@ -656,18 +664,16 @@ function Sync:newerPosition(entry, percent, fetched, pages)
         remote = entry.reading_progress
     end
     if not remote then return nil end
-    local base, gap = entry.progress_base, Sync.placeGap(pages)
+    local base = entry.progress_base
     if not queued then entry.reading_progress = remote end
     -- (the old base is kept then, so that several small steps add up to a change)
-    local unchanged = base and math.abs(remote - base) < math.min(0.005, gap)
+    local unchanged = base and math.abs(remote - base) < Sync.turnGap(pages)
     if not unchanged then entry.progress_base = remote end
     self.lib:flush()
     if unchanged or remote <= 0.01 or not percent then return nil end
     -- never compared before (older plugin version): unsent progress here is probably newer
     if not base and queued then return nil end
-    -- apps round positions a little differently
-    if math.abs(remote - percent) < gap then return nil end
-    return remote
+    return Sync.worthAsking(remote, percent, pages) and remote or nil
 end
 
 --- Send only this document's queued position (before the device sleeps), unless Reader's
@@ -678,7 +684,7 @@ end
 function Sync:sendPosition(entry, fetched, pages)
     local queued = self.lib:queuedProgress(entry.id)
     if not queued or not fetched then return false end
-    if entry.progress_base and math.abs(fetched - entry.progress_base) >= math.min(0.005, Sync.placeGap(pages)) then
+    if entry.progress_base and math.abs(fetched - entry.progress_base) >= Sync.turnGap(pages) then
         return false
     end
     if not self.api:updateDocument(entry.id, { reading_progress = queued }, "quick") then return false end
