@@ -21,7 +21,7 @@ Sync.LOCATION_NAMES = { new = "Inbox", later = "Later", shortlist = "Shortlist",
 -- @param api  readwiseapi instance
 -- @param opts { is_open = function(path) -> bool, delete_file = function(path),
 --   is_used = function(path) -> bool,
---   uploads = function() -> list of { title, file }: EPUBs on this device that the Readwise Books
+--   uploads = function() -> list of { title, file }: EPUBs on this device that the Books to Readwise
 --     plugin uploaded, or found in Readwise already (so they aren't downloaded again next to the original),
 --   epubs = function() -> list of all EPUBs on this device (see readwiseepubs), each with { file, size,
 --     title, authors, open, opened, last_read, highlights },

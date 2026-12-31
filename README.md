@@ -11,7 +11,7 @@ A KOReader plugin that puts your [Readwise Reader](https://readwise.io/read) lib
 
 Anything you do offline is queued and sent the next time you're online.
 
-This repository also has a second, separate plugin, **Readwise Books** (`readwisebooks.koplugin`). It sends the reading sessions KOReader records for your *books* to [Readwise Books](#readwise-books-plugin). Install either one or both: with both, they share one **Readwise** menu and one **Sync now**.
+This repository also has a second, separate plugin, **Books to Readwise** (`bookstoreadwise.koplugin`, called Readwise Books up to version 1.15.0). It sends the reading sessions KOReader records for your *books* to Readwise Books, see [below](#books-to-readwise-plugin). Install either one or both: with both, they share one **Readwise** menu and one **Sync now**.
 
 > This is an unofficial, community plugin. It isn't made by or affiliated with Readwise. It uses Readwise's public API with your own access token.
 
@@ -19,14 +19,20 @@ This repository also has a second, separate plugin, **Readwise Books** (`readwis
 
 1. Download `readwise-koplugin.zip` from the [latest release](../../releases/latest) and unzip it.
 2. Connect the Kindle over USB.
-3. Copy the `readwise.koplugin` folder to `koreader/plugins/` on the Kindle, so you end up with `/mnt/us/koreader/plugins/readwise.koplugin/main.lua`. For the Readwise Books plugin, copy `readwisebooks.koplugin` the same way.
+3. Copy the `readwise.koplugin` folder to `koreader/plugins/` on the Kindle, so you end up with `/mnt/us/koreader/plugins/readwise.koplugin/main.lua`. For the Books to Readwise plugin, copy `bookstoreadwise.koplugin` the same way. Leave out `readwisebooks.koplugin`: it's a copy of the same plugin that's only there for updating from version 1.15.0 or earlier.
 4. Eject the Kindle, then restart KOReader (top menu › ⚙ Tools › Exit › Restart KOReader).
 
 ### Updating
 
-From version 1.8.0 on, go to **Tools › Readwise › Check for updates** (**Readwise Reader** if you don't have Readwise Books) with Wi-Fi on. It shows what's new, and after you confirm, it updates Readwise Reader and Readwise Books (whichever of the two you have) and offers to restart KOReader. Your settings, token and documents aren't touched.
+From version 1.8.0 on, go to **Tools › Readwise › Check for updates** (**Readwise Reader** if you don't have Books to Readwise) with Wi-Fi on. It shows what's new, and after you confirm, it updates Readwise Reader and Books to Readwise (whichever of the two you have) and offers to restart KOReader. Your settings, token and documents aren't touched.
 
-It only checks when you tap it. The download comes from this repository's latest release and is checked against GitHub's checksum. Both plugins are replaced together: if anything fails, the versions you had are put back. If you only have Readwise Books, or to update from an older version, copy the plugins over USB as above.
+It only checks when you tap it. The download comes from this repository's latest release and is checked against GitHub's checksum. Both plugins are replaced together: if anything fails, the versions you had are put back. If you only have Books to Readwise, or to update from a version before 1.8.0, copy the plugins over USB as above.
+
+**From version 1.15.0 or earlier:** the second plugin was called Readwise Books then, in the folder `readwisebooks.koplugin`. After the update and a restart, it renames its folder to `bookstoreadwise.koplugin` and asks you to restart KOReader once more (on Android, close KOReader and open it again). Your settings, matches, gestures and the record of what was already sent are kept. If the folder can't be renamed, the plugin goes on working from the old one.
+
+If you copy the new folder over USB and the old one is still there, the old one is renamed to `readwisebooks.koplugin.old`, so that your reading isn't sent twice, and you're asked whether to delete it.
+
+There's another author's plugin that is also called Readwise Books and also uses the folder `readwisebooks.koplugin`. It's never changed or updated from here. It sends the same reading to Readwise and uses a settings file with the same name, so Books to Readwise stays off, with a message, while that one is on.
 
 ## Set up
 
@@ -44,11 +50,11 @@ All of these are under Tools › **Readwise** when you have both plugins. With o
 |---|---|
 | **Sync now** | Syncs books, then articles, and shows one summary. If one of them fails, the other still goes on. |
 | **Sync articles only** | Sends queued changes, then downloads the newest documents (100 per location by default) from the chosen locations. Documents you archived elsewhere are removed from the Kindle. |
-| **Sync books only** | What [Readwise Books](#readwise-books-plugin) does: reading sessions, highlights, uploads and positions. No articles are downloaded, so it's quicker. |
+| **Sync books only** | What [Books to Readwise](#books-to-readwise-plugin) does: reading sessions, highlights, uploads and positions. No articles are downloaded, so it's quicker. |
 | **Browse › Inbox / Later / Shortlist / Archive** | Lists the documents in that location (progress %, ⬇ = not downloaded yet). Tap to open, downloading it first if needed. Long-press to archive, move or delete the local copy. |
 | **Current document** | While reading: Archive, Move to Later/Shortlist/Inbox, or send progress and highlights now. |
 | **Open Readwise folder** | Opens the download folder in the file browser. |
-| **Match books** | Which of your books are matched to one in Readwise Books, see [below](#readwise-books-plugin). |
+| **Match books** | Which of your books are matched to one in Readwise Books, see [below](#books-to-readwise-plugin). |
 | **Check for updates** | Looks for a newer version of the plugins and installs it over Wi-Fi, after asking. |
 
 ## Quicker access
@@ -58,13 +64,13 @@ All of these are under Tools › **Readwise** when you have both plugins. With o
 - `extras/reader_menu_order.lua` → `koreader/settings/reader_menu_order.lua` (menu while reading)
 - `extras/filemanager_menu_order.lua` → `koreader/settings/filemanager_menu_order.lua` (menu in the file browser)
 
-Then restart KOReader. These files only change the order of the Tools menu. If you already have your own menu order files, add `"readwise",` and `"readwisebooks",` at the top of their `tools = { ... }` list instead.
+Then restart KOReader. These files only change the order of the Tools menu. If you already have your own menu order files, add `"readwise",` and `"readwisebooks",` (the menu item's name hasn't changed) at the top of their `tools = { ... }` list instead.
 
 **Use a gesture.** The plugin adds these actions under Settings › Taps and gestures › Gesture manager (pick a gesture, then look under General / Reader):
 
 - Readwise: sync now (books and articles, if you have both plugins)
 - Readwise: sync articles only
-- Readwise: sync books only (Readwise Books plugin)
+- Readwise: sync books only (Books to Readwise plugin)
 - Readwise: browse Inbox / Later / Shortlist / Archive
 - Readwise: archive current document (while reading)
 
@@ -125,9 +131,9 @@ AI, no politics = (tag:ai OR tag:"machine learning") AND tag__not:politics
 - Highlights are sent once. Editing a highlight's note after it has been sent doesn't update it in Readwise.
 - Settings, the document index and the offline queue are stored in `koreader/settings/readwise.lua`.
 
-## Readwise Books plugin
+## Books to Readwise plugin
 
-`readwisebooks.koplugin` sends your reading in KOReader to [Readwise Books](https://readwise.io/books): each reading session (when you read, for how long, and from what % to what %), so your progress, stats and reading streaks there include what you read on the Kindle. It also moves a book to **Currently reading** when you start it and to **Finished** when you mark it finished in KOReader (book status › Finished).
+`bookstoreadwise.koplugin` sends your reading in KOReader to [Readwise Books](https://readwise.io/books): each reading session (when you read, for how long, and from what % to what %), so your progress, stats and reading streaks there include what you read on the Kindle. It also moves a book to **Currently reading** when you start it and to **Finished** when you mark it finished in KOReader (book status › Finished).
 
 It works with the books you open in KOReader: EPUB, PDF, MOBI/AZW3 without DRM, and so on. KOReader can't open Kindle Store books (they're DRM-protected), so reading in Amazon's own reader isn't covered here. Readwise Books can import that from Kindle itself. From the Readwise Reader plugin's `Readwise` folder, **EPUBs** count as books: one that isn't in your Readwise Books library yet is added to it (Currently reading, started when you first opened it), and its reading is sent. **PDFs** there are synced only if they're already in your Readwise Books library, since many are papers or reports rather than books. Articles are always left out. Readwise doesn't pass Reader progress on to Readwise Books, so nothing is counted twice.
 
@@ -135,9 +141,9 @@ It also picks up your place from elsewhere: if you've read on in the Readwise Bo
 
 **Needs:** KOReader's **Reading statistics** plugin turned on (it is by default), since that's where the reading times come from, and a Readwise account with Readwise Books.
 
-**Set up:** if the Readwise Reader plugin already has your access token, there's nothing to do. Otherwise go to **Tools › Readwise Books › Settings › Set access token**.
+**Set up:** if the Readwise Reader plugin already has your access token, there's nothing to do. Otherwise go to **Tools › Books to Readwise › Settings › Set access token**.
 
-**Use:** with both plugins, these are in the **Tools › Readwise** menu, with the settings under **Settings › Books** (**Sync now** there syncs articles too). With only this plugin, they're in **Tools › Readwise Books**:
+**Use:** with both plugins, these are in the **Tools › Readwise** menu, with the settings under **Settings › Books** (**Sync now** there syncs articles too). With only this plugin, they're in **Tools › Books to Readwise**:
 
 - **Sync now** sends new reading sessions. The first time, it asks whether to send your earlier reading history from KOReader's statistics too, or only sessions from now on.
 - **Match books** lists your books in KOReader and whether each is matched to a book in your Readwise Books library. Books are matched automatically by ISBN (from the EPUB's metadata) or by exact title and author. For a book that isn't matched, tap it to choose the right book from your library, add it to Readwise Books, or not sync it at all. Other than EPUBs from the `Readwise` folder, and the EPUBs you're reading if you turned uploading on, books are never added to your library unless you choose to.
@@ -169,6 +175,7 @@ Notes:
 - If the connection drops while sessions are being sent, the plugin checks which ones Readwise recorded before sending again, so none are counted twice.
 - If Readwise recognizes a book being added as one you already have (say, under another title), it links to that one and keeps its shelf and dates.
 - Each session is sent once; the plugin remembers what it sent. If you delete a session in Readwise Books, it isn't sent again.
+- Settings, matches and the record of what was sent are stored in `koreader/settings/readwisebooks.lua` (the name from before the plugin was renamed).
 - The Readwise Books API is marked experimental by Readwise, so it may change.
 
 ## Files
@@ -186,7 +193,7 @@ Notes:
 | `readwisecollections.lua` | Keeps the "Readwise · …" KOReader collections up to date |
 | `readwisequery.lua` | Reads the queries of custom collections and matches documents (no UI code) |
 
-Readwise Books plugin (`readwisebooks.koplugin/`):
+Books to Readwise plugin (`bookstoreadwise.koplugin/`):
 
 | File | Purpose |
 |---|---|
@@ -196,6 +203,7 @@ Readwise Books plugin (`readwisebooks.koplugin/`):
 | `booksepub.lua` | Checks whether an EPUB is copy-protected |
 | `booksmatch.lua` | ISBN checks and title/author matching |
 | `booksapi.lua` | Readwise Books v1 HTTP client with rate-limit retry |
+| `booksfolder.lua` | Lets only one copy of the plugin run, and moves it from its old folder (no UI code) |
 
 ## Development
 
@@ -207,10 +215,10 @@ luajit tests/run.lua readwise.koplugin /tmp/readwise-test-out
 
 The tests use a fake Readwise server; they don't need a token or network access.
 
-The Readwise Books tests read a real SQLite statistics database, so run them with KOReader's own LuaJIT, from its folder (on a Mac, `KOReader.app/Contents/koreader`):
+The Books to Readwise tests read a real SQLite statistics database, so run them with KOReader's own LuaJIT, from its folder (on a Mac, `KOReader.app/Contents/koreader`):
 
 ```bash
-./luajit /path/to/repo/tests/books_run.lua /path/to/repo/readwisebooks.koplugin /tmp/readwisebooks-test
+./luajit /path/to/repo/tests/books_run.lua /path/to/repo/bookstoreadwise.koplugin /tmp/bookstoreadwise-test
 ```
 
 The updater's tests run the same way, with a new, empty folder for temporary files:
@@ -219,7 +227,13 @@ The updater's tests run the same way, with a new, empty folder for temporary fil
 ./luajit /path/to/repo/tests/update_run.lua /path/to/repo /tmp/readwise-update-test
 ```
 
-For a release, set the same `version` in both plugins' `_meta.lua` and tag it `v<version>`; the updater refuses a package whose versions don't match its tag. The zip must be named `readwise-koplugin.zip`.
+For a release, set the same `version` in both plugins' `_meta.lua` and tag it `v<version>`; the updater refuses a package whose versions don't match its tag. Build the zip with:
+
+```bash
+tools/package.sh
+```
+
+This makes `readwise-koplugin.zip` (the updater needs that name) with both plugins, and a copy of Books to Readwise as `readwisebooks.koplugin`: updaters up to version 1.15.0 refuse a zip without it.
 
 ## License
 

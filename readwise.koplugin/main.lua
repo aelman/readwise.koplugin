@@ -37,7 +37,7 @@ local NAMES = Sync.LOCATION_NAMES
 local Readwise = WidgetContainer:extend{
     name = "readwise",
     is_doc_only = false,
-    has_books_menu = true, -- tells the Readwise Books plugin that its menu is part of this one
+    has_books_menu = true, -- tells the Books to Readwise plugin that its menu is part of this one
 }
 
 local function notify(text)
@@ -952,10 +952,14 @@ function Readwise:addToMainMenu(menu_items)
     }
 end
 
---- The Readwise Books plugin, if it's there and its menu and sync can be part of this one.
+--- The Books to Readwise plugin, if it's there and its menu and sync can be part of this one.
+-- KOReader names plugins after their folder, which was readwisebooks.koplugin up to 1.15.0.
 function Readwise:books()
-    local books = self.ui.readwisebooks
-    return books and books.menuParts and books.runSync and books or nil
+    for __, name in ipairs({ "bookstoreadwise", "readwisebooks" }) do
+        local books = self.ui[name]
+        if books and books.menuParts and books.runSync then return books end
+    end
+    return nil
 end
 
 --- Make the menu one for both plugins: syncs for both and each, Match books, and the settings
@@ -1159,7 +1163,7 @@ local UPDATE_ERRORS = {
 }
 local PLUGIN_NAMES = {
     ["readwise.koplugin"] = _("Readwise Reader"),
-    ["readwisebooks.koplugin"] = _("Readwise Books"),
+    ["bookstoreadwise.koplugin"] = _("Books to Readwise"),
 }
 
 local function updateError(err)
@@ -1212,11 +1216,13 @@ end
 
 function Readwise:installUpdate(plugins_dir, release)
     local Update = require("readwiseupdate")
+    local installed = Update.installed(plugins_dir)
     NetworkMgr:runWhenOnline(function()
         local ok, err = withMessage(T(_("Installing version %1…"), release.version), function()
             return Update.install(plugins_dir, release)
         end)
         if not ok then return updateError(err) end
+        Update.carryDisabled(installed, G_reader_settings:readSetting("plugins_disabled"))
         UIManager:askForRestart(T(_("Updated to version %1. Restart KOReader to use it."), release.version))
     end)
 end
@@ -1577,7 +1583,7 @@ end
 
 --- Go to a position (0-1) that came from Readwise.
 function Readwise:jumpTo(position)
-    -- lets the Readwise Books plugin know this isn't reading progress
+    -- lets the Books to Readwise plugin know this isn't reading progress
     self.ui:handleEvent(Event:new("ReadwiseJump", self:getLastPercent()))
     self:goToPosition(position)
 end

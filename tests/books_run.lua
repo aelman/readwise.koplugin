@@ -1,5 +1,5 @@
--- Tests for readwisebooks.koplugin. Run from KOReader's folder with its luajit (for SQLite):
---   cd <KOReader>/koreader && ./luajit <repo>/tests/books_run.lua <repo>/readwisebooks.koplugin <tmpdir>
+-- Tests for bookstoreadwise.koplugin. Run from KOReader's folder with its luajit (for SQLite):
+--   cd <KOReader>/koreader && ./luajit <repo>/tests/books_run.lua <repo>/bookstoreadwise.koplugin <tmpdir>
 dofile("setupkoenv.lua")
 local plugin, tmp = arg[1], arg[2]
 package.path = plugin .. "/?.lua;" .. package.path
@@ -837,13 +837,74 @@ do
         and texts(set[3].sub_item_table)[1] == "Locations to download" and #set[4].sub_item_table == 6, "menu: settings of both")
     local only = {}
     setmetatable({ ui = {} }, { __index = Books }):addToMainMenu(only)
-    check(only.readwisebooks.text == "Readwise Books" and #only.readwisebooks.sub_item_table == 4, "menu: only Readwise Books")
+    check(only.readwisebooks.text == "Books to Readwise" and #only.readwisebooks.sub_item_table == 4, "menu: only Books to Readwise")
     only = {}
     setmetatable({ ui = {}, lib = ui.readwise.lib }, { __index = Reader }):addToMainMenu(only)
     check(only.readwise.text == "Readwise Reader" and #only.readwise.sub_item_table == 7, "menu: only Readwise Reader")
     only = {}
     setmetatable({ ui = { readwise = {} } }, { __index = Books }):addToMainMenu(only)
     check(only.readwisebooks ~= nil, "menu: with an older Readwise Reader")
+    -- KOReader names the plugin after its folder
+    local foreign = {}
+    local renamed = setmetatable({ ui = { bookstoreadwise = ui.readwisebooks, readwisebooks = foreign } }, { __index = Reader })
+    check(renamed:books() == ui.readwisebooks, "menu: found under the new folder's name")
+    check(setmetatable({ ui = { readwisebooks = foreign } }, { __index = Reader }):books() == nil, "menu: another author's plugin isn't taken for ours")
+    local later = {}
+    package.loaded["ui/uimanager"].scheduleIn = function(_, _s, f) table.insert(later, f) end
+    local new_ui = { menu = { registerToMainMenu = function() end } }
+    local inst = setmetatable({ ui = new_ui }, { __index = Books })
+    inst:init()
+    check(new_ui.readwisebooks == inst and #later == 1, "init: an older Readwise Reader finds it")
+
+    -- moving to the new folder, with settings and what was sent
+    local home = tmp .. "/move/plugins"
+    os.execute(string.format("rm -rf '%s/move' && mkdir -p '%s' && cp -R '%s' '%s/readwisebooks.koplugin'", tmp, home, plugin, home))
+    local settings_file = sdir .. "/readwisebooks.lua"
+    local function settingsNow() local fh = io.open(settings_file, "rb") local c = fh:read("*a") fh:close() return c end
+    store2:saveSetting("sent", { auto = { 1, 2, 3 } }) store2:flush()
+    local was = settingsNow()
+    local first = package.loaded["booksfolder"]
+    package.loaded["booksfolder"] = nil
+    local old_path = package.path
+    package.path = home .. "/readwisebooks.koplugin/?.lua;" .. package.path
+    local Moved = dofile(home .. "/readwisebooks.koplugin/main.lua")
+    local dev, asked = package.loaded["device"], {}
+    package.loaded["ui/uimanager"].askForRestart = function(_, t) table.insert(asked, t) end
+    dev.canRestart = function() return true end
+    setmetatable({ ui = {} }, { __index = Moved }):checkFolder()
+    check(#asked == 1 and asked[1]:find("now called Books to Readwise", 1, true) and lfs.attributes(home .. "/bookstoreadwise.koplugin/main.lua")
+        and not lfs.attributes(home .. "/readwisebooks.koplugin"), "move: folder renamed, asks for a restart")
+    setmetatable({ ui = {} }, { __index = Moved }):checkFolder()
+    check(#asked == 1, "move: asks once")
+    package.loaded["booksfolder"] = nil
+    package.path = home .. "/bookstoreadwise.koplugin/?.lua;" .. old_path
+    local Again = dofile(home .. "/bookstoreadwise.koplugin/main.lua")
+    Again.store = nil
+    local n_before = #shown
+    setmetatable({ ui = {} }, { __index = Again }):checkFolder()
+    local kept = LuaSettings:open(settings_file)
+    check(settingsNow() == was and #kept:readSetting("sent").auto == 3 and kept:readSetting("token") == "x" and #asked == 1 and #shown == n_before,
+        "move: settings and sent sessions the same after the restart")
+    -- on a device that can't restart KOReader
+    os.rename(home .. "/bookstoreadwise.koplugin", home .. "/readwisebooks.koplugin")
+    package.loaded["booksfolder"] = nil
+    package.path = home .. "/readwisebooks.koplugin/?.lua;" .. old_path
+    dev.canRestart = function() return false end
+    setmetatable({ ui = {} }, { __index = dofile(home .. "/readwisebooks.koplugin/main.lua") }):checkFolder()
+    check(#asked == 1 and shown[#shown].text:find("close KOReader and open it again", 1, true), "move: on Android, asks to close and open it")
+    -- a second copy, and an old one that was set aside
+    check(dofile(plugin .. "/main.lua").disabled == true, "two copies: the second one doesn't load")
+    first.aside = tmp .. "/move/aside"
+    os.execute("mkdir -p '" .. first.aside .. "/sub'")
+    inst:checkFolder()
+    local q = shown[#shown]
+    check(q.kind == "confirm" and q.text:find("move/aside", 1, true) and lfs.attributes(tmp .. "/move/aside"), "set aside: asks before deleting")
+    q.ok_callback()
+    check(not lfs.attributes(tmp .. "/move/aside"), "set aside: deleted after Yes")
+    local count_now = #shown
+    inst:checkFolder()
+    check(#shown == count_now, "set aside: asks once")
+    package.path = old_path
 
     local order = {}
     ui.readwise.updateCollections = function() end

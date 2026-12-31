@@ -1,5 +1,5 @@
 --[[--
-Updates the plugins of this repository (Readwise Reader and Readwise Books) to the latest
+Updates the plugins of this repository (Readwise Reader and Books to Readwise) to the latest
 GitHub release. No UI here.
 
 Everything is downloaded, checked and unpacked next to the plugins first; then the plugin
@@ -23,7 +23,9 @@ local Update = {}
 Update.LATEST = "https://api.github.com/repos/aelman/readwise.koplugin/releases/latest"
 Update.ASSET = "readwise-koplugin.zip"
 -- the Reader plugin (which runs the update) last
-Update.PLUGINS = { "readwisebooks.koplugin", "readwise.koplugin" }
+Update.PLUGINS = { "bookstoreadwise.koplugin", "readwise.koplugin" }
+-- what a plugin's folder was called before (up to 1.15.0)
+Update.OLD_NAMES = { ["bookstoreadwise.koplugin"] = "readwisebooks.koplugin" }
 Update.MAX_BYTES = 5 * 1024 * 1024
 Update.WORK_DIR = ".readwise-update"
 
@@ -43,16 +45,31 @@ end
 
 local function versionIn(meta) return meta and meta:match('version%s*=%s*"([%d%.]+)"') end
 
---- The installed plugins: { { name, dir, version (nil before 1.8.0), link = true if it's a symlink } }
+--- Is the plugin in this folder our Books plugin? Another author's has the same old folder name.
+local function isOurBooks(dir)
+    local fh = io.open(dir .. "/main.lua", "rb")
+    if not fh then return false end
+    local head = fh:read(4096) or ""
+    fh:close()
+    return head:find("@module koplugin.readwisebooks", 1, true) ~= nil
+end
+
+--- The installed plugins: { { name, dir, version (nil before 1.8.0), link = true if it's a symlink,
+-- old_name = its folder's name, if that's still the old one } }. An update moves it to the new name.
 function Update.installed(plugins_dir)
     local out = {}
     for _, name in ipairs(Update.PLUGINS) do
-        local dir = plugins_dir .. "/" .. name
+        local dir, old_name = plugins_dir .. "/" .. name, Update.OLD_NAMES[name]
+        if old_name and not lfs.symlinkattributes(dir, "mode") and isOurBooks(plugins_dir .. "/" .. old_name) then
+            dir = plugins_dir .. "/" .. old_name
+        else
+            old_name = nil
+        end
         if lfs.attributes(dir, "mode") == "directory" then
             local fh = io.open(dir .. "/_meta.lua", "rb")
             local meta = fh and fh:read("*a")
             if fh then fh:close() end
-            table.insert(out, { name = name, dir = dir, version = versionIn(meta),
+            table.insert(out, { name = name, dir = dir, version = versionIn(meta), old_name = old_name,
                 link = lfs.symlinkattributes(dir, "mode") == "link" or nil })
         end
     end
@@ -181,8 +198,9 @@ function Update.replace(plugins_dir, installed, packages, rename)
     local function undo()
         for i = #moved, 1, -1 do
             local p = moved[i]
-            if lfs.attributes(p.dir, "mode") then rename(p.dir, work .. "/new/" .. p.name) end
-            if not rename(work .. "/old/" .. p.name, p.dir) then
+            local new_dir = plugins_dir .. "/" .. p.name
+            if lfs.attributes(new_dir, "mode") then rename(new_dir, work .. "/new/" .. p.name) end
+            if not rename(work .. "/old/" .. (p.old_name or p.name), p.dir) then
                 logger.err("Readwise update: could not put back", p.dir)
                 return "restore_failed"
             end
@@ -190,12 +208,27 @@ function Update.replace(plugins_dir, installed, packages, rename)
         return "write_failed"
     end
     for _, p in ipairs(installed) do
-        if not rename(p.dir, work .. "/old/" .. p.name) then return false, undo() end
+        if not rename(p.dir, work .. "/old/" .. (p.old_name or p.name)) then return false, undo() end
         table.insert(moved, p)
-        if not rename(work .. "/new/" .. p.name, p.dir) then return false, undo() end
+        if not rename(work .. "/new/" .. p.name, plugins_dir .. "/" .. p.name) then return false, undo() end
     end
     pcall(ffiutil.fsyncDirectory, plugins_dir)
     return true
+end
+
+--- KOReader remembers plugins you turned off by their folder's name: keep a plugin off when an
+-- update moved it to a new one.
+-- @param installed from before the update
+-- @param disabled KOReader's plugins_disabled setting (changed in place), or nil
+function Update.carryDisabled(installed, disabled)
+    if type(disabled) ~= "table" then return end
+    for _, p in ipairs(installed) do
+        local old = p.old_name and p.old_name:gsub("%.koplugin$", "")
+        if old and disabled[old] then
+            disabled[p.name:gsub("%.koplugin$", "")] = true
+            disabled[old] = nil
+        end
+    end
 end
 
 --- Download and install `release` for all installed plugins.
@@ -211,8 +244,12 @@ function Update.install(plugins_dir, release, progress)
     local work = plugins_dir .. "/" .. Update.WORK_DIR
     if lfs.attributes(work, "mode") then
         -- a plugin is only missing from its place if an earlier update couldn't put it back
+        local there = {}
+        for _, p in ipairs(installed) do there[p.name] = true end
         for _, name in ipairs(Update.PLUGINS) do
-            if lfs.attributes(work .. "/old/" .. name, "mode") and not lfs.attributes(plugins_dir .. "/" .. name, "mode") then
+            local old_name = Update.OLD_NAMES[name]
+            if not there[name] and (lfs.attributes(work .. "/old/" .. name, "mode")
+                    or old_name and lfs.attributes(work .. "/old/" .. old_name, "mode")) then
                 return false, "restore_failed"
             end
         end

@@ -50,7 +50,8 @@ end
 local good = {
     { "readwise.koplugin/_meta.lua", meta("1.9.0") }, { "readwise.koplugin/main.lua", "return 'new reader'" },
     { "readwise.koplugin/added.lua", "return 1" }, { "readwise.koplugin/sub/icon.svg", "<svg/>" },
-    { "readwisebooks.koplugin/_meta.lua", meta("1.9.0") }, { "readwisebooks.koplugin/main.lua", "return 'new books'" },
+    { "bookstoreadwise.koplugin/_meta.lua", meta("1.9.0") }, { "bookstoreadwise.koplugin/main.lua", "return 'new books'" },
+    { "readwisebooks.koplugin/_meta.lua", meta("1.9.0") }, { "readwisebooks.koplugin/main.lua", "return 'copy for old updaters'" },
     { "README.md", "hi" }, { "evil.koplugin/main.lua", "return 0" },
 }
 local function publish(files, sha)
@@ -67,12 +68,12 @@ local function install(both) -- a fresh plugins folder with old versions
     write(dir .. "/readwise.koplugin/_meta.lua", meta("1.8.0")) write(dir .. "/readwise.koplugin/main.lua", "return 'old reader'")
     write(dir .. "/readwise.koplugin/removed.lua", "return 1")
     if both ~= false then
-        write(dir .. "/readwisebooks.koplugin/_meta.lua", "return {}") write(dir .. "/readwisebooks.koplugin/main.lua", "return 'old books'")
+        write(dir .. "/bookstoreadwise.koplugin/_meta.lua", "return {}") write(dir .. "/bookstoreadwise.koplugin/main.lua", "return 'old books'")
     end
     write(dir .. "/other.koplugin/main.lua", "return 'other'")
     return dir
 end
-local function state(dir) return read(dir .. "/readwise.koplugin/main.lua"), read(dir .. "/readwisebooks.koplugin/main.lua") end
+local function state(dir) return read(dir .. "/readwise.koplugin/main.lua"), read(dir .. "/bookstoreadwise.koplugin/main.lua") end
 local function untouched(dir, name)
     local r, b = state(dir)
     check(r == "return 'old reader'" and b == "return 'old books'" and read(dir .. "/readwise.koplugin/removed.lua")
@@ -93,7 +94,7 @@ check(not lfs.attributes(dir .. "/evil.koplugin") and read(dir .. "/other.koplug
 check(not lfs.attributes(dir .. "/.readwise-update"), "install: cleaned up")
 check(not Update.needed(Update.installed(dir), "1.9.0"), "install: now the latest")
 dir = install(false)
-check(Update.install(dir, rel) == true and not lfs.attributes(dir .. "/readwisebooks.koplugin"), "install: a plugin you don't have isn't added")
+check(Update.install(dir, rel) == true and not lfs.attributes(dir .. "/bookstoreadwise.koplugin") and not lfs.attributes(dir .. "/readwisebooks.koplugin"), "install: a plugin you don't have isn't added")
 
 -- failures
 local function fails(name, want, setup)
@@ -147,6 +148,126 @@ dir = install()
 os.rename(dir .. "/readwise.koplugin", dir .. "/elsewhere")
 os.execute(string.format("ln -s '%s/elsewhere' '%s/readwise.koplugin'", dir, dir))
 check(select(2, Update.install(dir, rel)) == "linked" and read(dir .. "/elsewhere/main.lua") == "return 'old reader'", "links: refused, target unchanged")
+
+-- the Books plugin under its old folder name (up to 1.15.0) ------------------------------------
+local MARK = "-- @module koplugin.readwisebooks\n"
+local NEW, OLD = "/bookstoreadwise.koplugin", "/readwisebooks.koplugin"
+local FOREIGN = "return 'another author'"
+local function there(path) return lfs.symlinkattributes(path, "mode") ~= nil end
+local function installOld(main) -- as install(), with Books in the old folder
+    local d = install(false)
+    write(d .. OLD .. "/_meta.lua", meta("1.8.0")) write(d .. OLD .. "/main.lua", main or MARK .. "return 'old books'")
+    return d
+end
+publish(good)
+rel = Update.latest()
+dir = installOld()
+local before = Update.installed(dir)
+check(#before == 2 and before[1].name == "bookstoreadwise.koplugin" and before[1].old_name == "readwisebooks.koplugin" and before[1].version == "1.8.0", "old name: recognized as ours")
+check(Update.install(dir, rel) == true and read(dir .. NEW .. "/main.lua") == "return 'new books'" and not there(dir .. OLD)
+    and read(dir .. "/readwise.koplugin/main.lua") == "return 'new reader'" and not there(dir .. "/.readwise-update"), "old name: updated and moved to the new folder")
+local off = { readwisebooks = true, other = true }
+Update.carryDisabled(before, off)
+check(off.bookstoreadwise and off.readwisebooks == nil and off.other, "old name: a plugin that's off stays off")
+off = { other = true }
+Update.carryDisabled(before, off) Update.carryDisabled(before, nil)
+check(off.bookstoreadwise == nil, "old name: and one that's on stays on")
+dir = installOld(FOREIGN)
+check(#Update.installed(dir) == 1 and Update.install(dir, rel) == true and read(dir .. OLD .. "/main.lua") == FOREIGN and not there(dir .. NEW), "old name: another author's plugin left alone")
+dir = install()
+write(dir .. OLD .. "/main.lua", FOREIGN)
+check(Update.install(dir, rel) == true and read(dir .. OLD .. "/main.lua") == FOREIGN and select(2, state(dir)) == "return 'new books'", "old name: also next to ours")
+for fail_at = 1, 4 do
+    local d = installOld()
+    write(tmp .. "/p.zip", server["https://cdn/zip"].body)
+    local calls = 0
+    local ok, err = Update.replace(d, Update.installed(d), Update.unpack(tmp .. "/p.zip", "1.9.0"), function(from, to)
+        calls = calls + 1
+        if calls == fail_at then return nil, "disk" end
+        return os.rename(from, to)
+    end)
+    check(ok == false and err == "write_failed" and read(d .. OLD .. "/main.lua") == MARK .. "return 'old books'" and not there(d .. NEW)
+        and read(d .. "/readwise.koplugin/main.lua") == "return 'old reader'", "old name, move " .. fail_at .. " fails: both put back")
+end
+dir = installOld()
+os.execute("mkdir -p '" .. dir .. "/.readwise-update/old' && mv '" .. dir .. OLD .. "' '" .. dir .. "/.readwise-update/old/'")
+check(select(2, Update.install(dir, rel)) == "restore_failed" and there(dir .. "/.readwise-update/old" .. OLD), "old name: the only copy in the work folder is kept")
+
+-- the real package, installed by the updater of 1.15.0
+local package_zip = tmp .. "/package.zip"
+check(os.execute("'" .. repo .. "/tools/package.sh' '" .. package_zip .. "' >/dev/null") == 0, "package: built")
+local version = Update.installed(repo)[1].version
+local function publishPackage()
+    local z = read(package_zip)
+    server["https://cdn/zip"] = { body = z }
+    server[Update.LATEST] = { body = J.encode({ tag_name = "v" .. version, body = "", assets = {
+        { name = Update.ASSET, browser_download_url = "https://cdn/zip", digest = "sha256:" .. sha256(z) } } }) }
+end
+publishPackage()
+local Old = dofile(repo .. "/tests/fixtures/readwiseupdate-1.15.0.lua")
+dir = installOld()
+check(Old.install(dir, Old.latest()) == true and there(dir .. OLD .. "/booksfolder.lua") and not there(dir .. NEW)
+    and Update.installed(dir)[1].version == version, "from 1.15.0: installed in the old folder")
+local same = os.execute(string.format("diff -r '%s' '%s' >/dev/null", dir .. OLD, repo .. NEW)) == 0
+check(same, "from 1.15.0: a complete copy")
+local from_old = dir
+dir = installOld()
+check(Update.install(dir, Update.latest()) == true and there(dir .. NEW .. "/booksfolder.lua") and not there(dir .. OLD), "package: with the new updater, only the new folder")
+
+-- which copy runs, and the move to the new folder
+local settings = {}
+G_reader_settings = { readSetting = function(_, k) return settings[k] end }
+local function folder(d) return dofile((d or repo) .. NEW .. "/booksfolder.lua") end -- as when KOReader starts
+local function noRename() return nil, "read-only" end
+local F = dofile(from_old .. OLD .. "/booksfolder.lua")
+check(F.claim(from_old .. OLD) and F.switch() and there(from_old .. NEW .. "/main.lua") and not there(from_old .. OLD), "switch: folder renamed")
+check(F.switch() == false, "switch: once")
+F = folder(from_old)
+check(F.claim(from_old .. NEW) and F.switch() == false and F.aside == nil, "switch: nothing to do after a restart")
+dir = installOld()
+F = folder()
+check(F.claim(dir .. OLD) and F.switch(noRename) == false and there(dir .. OLD) and not there(dir .. NEW), "switch: goes on in the old folder when renaming fails")
+F = folder()
+check(F.claim(dir .. OLD) and F.switch() == true, "switch: tried again the next time")
+dir = installOld()
+write(dir .. NEW .. "/main.lua", "x")
+F = folder()
+check(F.claim(dir .. OLD) and F.switch() == false and read(dir .. NEW .. "/main.lua") == "x", "switch: never over another folder")
+dir = installOld()
+os.execute(string.format("mv '%s' '%s/elsewhere' && ln -s '%s/elsewhere' '%s'", dir .. OLD, dir, dir, dir .. OLD))
+F = folder()
+check(F.claim(dir .. OLD) and F.switch() == false and there(dir .. OLD), "switch: not for a link")
+dir = installOld(FOREIGN)
+F = folder()
+F.claim(dir .. OLD)
+check(F.switch() == false and there(dir .. OLD), "switch: only our own plugin")
+
+local function both(old_main, with_folder)
+    local d = installOld(old_main)
+    write(d .. NEW .. "/main.lua", MARK .. "return 'new books'")
+    if with_folder then write(d .. OLD .. "/booksfolder.lua", "return {}") end
+    return d, folder()
+end
+dir, F = both()
+check(F.claim(dir .. NEW) and F.aside == dir .. OLD .. ".old" and not there(dir .. OLD) and read(F.aside .. "/main.lua"):find("old books"), "both: 1.15.0 set aside, not deleted")
+check(select(2, F.claim(dir .. OLD)) == "running", "both: only one runs")
+dir, F = both()
+write(dir .. OLD .. ".old/main.lua", "earlier")
+check(F.claim(dir .. NEW) and F.aside == dir .. OLD .. ".old2" and read(dir .. OLD .. ".old/main.lua") == "earlier", "both: an earlier one isn't overwritten")
+dir, F = both()
+local may, why = F.claim(dir .. NEW, noRename)
+check(may == false and why == "old_copy" and F.running == nil and there(dir .. OLD), "both: 1.15.0 can't be set aside, so the new one doesn't run")
+dir, F = both(nil, true)
+check(F.claim(dir .. NEW, noRename) and select(2, F.claim(dir .. OLD)) == "running", "both: a newer copy stands down by itself")
+dir, F = both()
+settings.plugins_disabled = { readwisebooks = true }
+check(F.claim(dir .. NEW) and F.aside == nil and there(dir .. OLD), "both: one that's turned off stays where it is")
+settings.plugins_disabled = nil
+dir, F = both(FOREIGN)
+may, why = F.claim(dir .. NEW)
+check(may == false and why == "other_plugin" and read(dir .. OLD .. "/main.lua") == FOREIGN, "another author's plugin: not touched, and ours doesn't send too")
+settings.plugins_disabled = { readwisebooks = true }
+check(folder().claim(dir .. NEW) == true and there(dir .. OLD), "another author's plugin: ours runs when that one is off")
 
 print(failed == 0 and "ALL PASSED" or (failed .. " FAILED"))
 os.exit(failed == 0 and 0 or 1)
