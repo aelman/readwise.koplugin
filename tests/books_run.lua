@@ -971,6 +971,27 @@ do
     inst:init()
     check(new_ui.readwisebooks == inst and #later == 1, "init: an older Readwise Reader finds it")
 
+    -- Match books, with a book in each state (one that isn't matched crashed it up to 1.16.0)
+    local old_links = store2:readSetting("links")
+    store2:saveSetting("links", { m1 = { book_id = 5, title = "Lantern Street" }, m2 = { skip = true } })
+    local matcher = setmetatable({ ui = {}, newSync = function() return { books = function() return {
+        { md5 = "m1", title = "Lantern Street", file = "/b/1.epub", isbns = {} }, { md5 = "m2", title = "Far Harbour", file = "/b/2.epub", isbns = {} },
+        { md5 = "m3", file = "/b/The Baker's Umbrella.epub", isbns = {} } } end } end }, { __index = Books })
+    local opened, match_err = pcall(matcher.showMatches, matcher)
+    local rows = {}
+    for _, it in ipairs(opened and shown[#shown].item_table or {}) do table.insert(rows, it.text .. "=" .. it.mandatory) end
+    check(table.concat(rows, "|") == "Lantern Street=✓|Far Harbour=not synced|The Baker's Umbrella.epub=not matched",
+        "match books: matched, not synced and not matched " .. tostring(match_err or ""))
+    local want = { "Match to a different book…|Unmatch|Don't sync this book", "Sync this book",
+        "Choose from my Readwise Books library…|Add to Readwise Books|Don't sync this book" }
+    for i, it in ipairs(opened and shown[#shown].item_table or {}) do
+        local tapped, tap_err = pcall(it.callback)
+        local names = {}
+        for _, row in ipairs(tapped and shown[#shown].buttons or {}) do table.insert(names, row[1].text) end
+        check(table.concat(names, "|") == want[i], "match books: tapping book " .. i .. " " .. tostring(tap_err or ""))
+    end
+    store2:saveSetting("links", old_links)
+
     -- moving to the new folder, with settings and what was sent
     local home = tmp .. "/move/plugins"
     os.execute(string.format("rm -rf '%s/move' && mkdir -p '%s' && cp -R '%s' '%s/readwisebooks.koplugin'", tmp, home, plugin, home))
