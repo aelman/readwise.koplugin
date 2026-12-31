@@ -127,22 +127,37 @@ function API:getBook(id, editions)
     return true, b and b.id == id and dropNulls(b) or nil
 end
 
---- A book's sessions that started after `started_after` (ISO time), at most 100.
-function API:listSessions(book_id, started_after)
-    local ok, res = self:request("GET", "/sessions" .. API.buildQuery({ book_ids = book_id,
-        started_after = started_after, limit = 100 }))
-    if not ok then return false, res end
-    return true, res.results or {}
+--- Sessions of one or more books that started after `started_after` (ISO time).
+-- @param book_ids an id or a list of ids
+function API:listSessions(book_ids, started_after)
+    if type(book_ids) ~= "table" then book_ids = { book_ids } end
+    local all = {}
+    for i = 1, #book_ids, 100 do
+        local url = "/sessions" .. API.buildQuery({ started_after = started_after, limit = 1000,
+            book_ids = table.concat(book_ids, ",", i, math.min(i + 99, #book_ids)) })
+        local pages = 0
+        while url do
+            -- (a part of the list would look like the rest was never recorded)
+            if pages >= 50 then return false, "too_many" end
+            local ok, res = self:request("GET", url)
+            if not ok then return false, res end
+            for _, s in ipairs(res.results or {}) do table.insert(all, dropNulls(s)) end
+            url = type(res.next) == "string" and res.next ~= "" and res.next or nil
+            pages = pages + 1
+        end
+    end
+    return true, all
 end
 
---- POST/PATCH a batch endpoint in chunks of `size`; returns ok, per-item results (in order).
+--- POST/PATCH a batch endpoint in chunks of `size`; returns ok, per-item results (in order);
+-- or false, error, the results so far and the HTTP code.
 function API:batch(method, path, items, size)
     local results = {}
     for i = 1, #items, size do
         local chunk = {}
         for j = i, math.min(i + size - 1, #items) do table.insert(chunk, items[j]) end
-        local ok, res = self:request(method, path, { items = chunk })
-        if not ok then return false, res, results end
+        local ok, res, code = self:request(method, path, { items = chunk })
+        if not ok then return false, res, results, code end
         for j = 1, #chunk do
             table.insert(results, (res.results or {})[j] or { status = "error", error = "missing result" })
         end

@@ -1,12 +1,30 @@
 --[[--
-Readwise Books for KOReader.
+Books to Readwise for KOReader (called Readwise Books up to version 1.15.0).
 
 Sends the reading sessions KOReader records (Reading statistics) to Readwise Books, and
 moves books to the Currently reading / Finished shelves. Uses the same access token as the
 Readwise Reader plugin, if that's set up.
 
+The next line also tells our own copies from another author's plugin: keep it as it is.
 @module koplugin.readwisebooks
 ]]
+
+-- before anything else: only one copy may run (see booksfolder.lua)
+local Folder = require("booksfolder")
+local may_run, why_not = Folder.claim(debug.getinfo(1, "S").source:match("^@(.*)/[^/]*$"))
+if not may_run then
+    local gettext = require("gettext")
+    local text = ({
+        old_copy = gettext("There's an older copy of Books to Readwise, called Readwise Books, and it couldn't be set aside. The older one is used for now.\n\nTo use the new one, delete the folder plugins/readwisebooks.koplugin and restart KOReader."),
+        other_plugin = gettext("Books to Readwise is off, because another plugin, Readwise Books, sends your reading to Readwise too.\n\nTo use Books to Readwise, turn the other one off in the plugin manager and restart KOReader."),
+    })[why_not]
+    if text then
+        require("ui/uimanager"):scheduleIn(1, function()
+            require("ui/uimanager"):show(require("ui/widget/infomessage"):new{ text = text })
+        end)
+    end
+    return { disabled = true }
+end
 
 local lfs = require("libs/libkoreader-lfs")
 local ButtonDialog = require("ui/widget/buttondialog")
@@ -37,6 +55,8 @@ local Match = require("booksmatch")
 local Stats = require("booksstats")
 local Sync = require("bookssync")
 
+-- The names inside (settings files, actions, events, menu item) are still the old ones, so that
+-- settings, gestures and what was already sent carry over.
 local ReadwiseBooks = WidgetContainer:extend{
     name = "readwisebooks",
     is_doc_only = false,
@@ -59,6 +79,34 @@ end
 function ReadwiseBooks:init()
     self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
+    -- KOReader names plugins after their folder; Readwise Reader up to 1.15.0 looks for this one
+    if self.ui.readwisebooks == nil then self.ui.readwisebooks = self end
+    UIManager:scheduleIn(1, function() self:checkFolder() end)
+end
+
+--- Move to the new folder, or ask about an older copy that was set aside.
+function ReadwiseBooks:checkFolder()
+    if Folder.switch() then
+        if Device:canRestart() then
+            UIManager:askForRestart(_("Readwise Books is now called Books to Readwise. Your settings and matches are kept.\n\nRestart KOReader to finish the change."))
+        else
+            UIManager:show(InfoMessage:new{ text = _("Readwise Books is now called Books to Readwise. Your settings and matches are kept.\n\nTo finish the change, close KOReader and open it again.") })
+        end
+    elseif Folder.aside then
+        local aside = Folder.aside
+        Folder.aside = nil -- ask once
+        UIManager:show(ConfirmBox:new{
+            text = T(_("Books to Readwise replaces Readwise Books, so the old copy was turned off. Its folder is now:\n\n%1\n\nDelete that folder? Your settings and matches are kept."), aside),
+            ok_text = _("Delete"),
+            cancel_text = _("Keep"),
+            ok_callback = function()
+                local ok, err = FFIUtil.purgeDir(aside)
+                if not ok then
+                    UIManager:show(InfoMessage:new{ text = T(_("Couldn't delete the folder: %1"), tostring(err)) })
+                end
+            end,
+        })
+    end
 end
 
 function ReadwiseBooks:onDispatcherRegisterActions()
@@ -257,6 +305,9 @@ local function summary(stats)
     local function books(list, text)
         if #list > 0 then table.insert(lines, T(text, table.concat(list, ", "))) end
     end
+    books(stats.refused, _("Readwise refused some reading sessions of: %1\nSync now tries them again."))
+    books(stats.given_up, _("Readwise kept refusing some reading sessions, so they aren't tried again: %1"))
+    books(stats.future, _("Some reading wasn't sent, because its date is in the future: %1\nCheck the date and time on this device."))
     books(stats.uploaded, _("Uploaded to Readwise: %1"))
     books(stats.processing, _("Uploaded, and Readwise is still processing: %1\nTheir reading is sent at a later sync."))
     books(stats.upload_failed, _("Couldn't upload: %1"))
@@ -759,7 +810,7 @@ function ReadwiseBooks:showMatches()
     end
     local links = state():readSetting("links") or {}
     local items = {}
-    for _, b in ipairs(books) do
+    for _i, b in ipairs(books) do
         local link = links[b.md5]
         local mandatory = not link and _("not matched") or link.skip and _("not synced") or "✓"
         table.insert(items, {
@@ -942,7 +993,7 @@ function ReadwiseBooks:addToMainMenu(menu_items)
     local parts = self:menuParts()
     parts.match.separator = true
     menu_items.readwisebooks = {
-        text = _("Readwise Books"),
+        text = _("Books to Readwise"),
         sorting_hint = "tools",
         sub_item_table = {
             { text = _("Sync now"), callback = function() self:syncNow() end },

@@ -1,5 +1,5 @@
--- Tests for readwisebooks.koplugin. Run from KOReader's folder with its luajit (for SQLite):
---   cd <KOReader>/koreader && ./luajit <repo>/tests/books_run.lua <repo>/readwisebooks.koplugin <tmpdir>
+-- Tests for bookstoreadwise.koplugin. Run from KOReader's folder with its luajit (for SQLite):
+--   cd <KOReader>/koreader && ./luajit <repo>/tests/books_run.lua <repo>/bookstoreadwise.koplugin <tmpdir>
 dofile("setupkoenv.lua")
 local plugin, tmp = arg[1], arg[2]
 package.path = plugin .. "/?.lua;" .. package.path
@@ -51,6 +51,22 @@ check(lb and lb.id == 4 and how == "title", "match: title only when it's the one
 lb = Match.find({ title = "Dune", isbns = {} }, library)
 check(lb == nil, "match: title only, two candidates → none")
 check(Match.find({ title = "Old Book", authors = "Gone Author", isbns = {} }, library) == nil, "match: deleted books ignored")
+
+-- volumes that differ only in the subtitle
+do
+    local function lib(...) local out = {} for i, t in ipairs({ ... }) do out[i] = { id = i, title = t, author = "Ann Writer", status = "finished", product = {} } end return out end
+    local function find(title, ...) local l, h = Match.find({ title = title, authors = "Ann Writer" }, lib(...)) return l and l.id, h end
+    check(find("Saga: Volume Two", "Saga: Volume One", "Saga: Volume Two") == 2, "volumes: the right one of two")
+    local id, h = find("Saga: Volume Three", "Saga: Volume One", "Saga: Volume Two")
+    check(id == nil and h == nil, "volumes: another volume isn't a match")
+    check(find("Saga (Book 3)", "Saga: Volume One", "Saga #1: x", "Saga: Vol. III") == 3, "volumes: numbers in words, digits or Roman")
+    check(select(2, find("Saga: Volume Three", "Saga")) == "unsure", "volumes: maybe the whole series, you choose")
+    check(find("Saga", "Saga (The Saga Series, Book 1)") == 1, "volumes: series name in brackets still matches")
+    check(select(2, find("Saga", "Saga (Saga, #1)", "Saga (Saga, #2)")) == "unsure", "volumes: two it could be, you choose")
+    check(find("Sapiens: A Brief History", "Sapiens: A Brief History of Humankind") == 1, "subtitle: a shorter form matches")
+    check(find("Sapiens", "Sapiens: A Brief History of Humankind") == 1, "subtitle: none on one side matches")
+    check(select(2, find("Collected: Poems", "Collected: Letters")) == "unsure", "subtitle: different ones, you choose")
+end
 
 -- 4. sessions from page rows
 local T0 = 1765000000
@@ -130,6 +146,7 @@ function fake:createSessions(items)
     end
     return true, res
 end
+function fake:listSessions() return true, {} end
 function fake:updateBooks(items)
     local res = {}
     for _, it in ipairs(items) do table.insert(self.updates, it); table.insert(res, { id = it.id, status = "updated" }) end
@@ -200,7 +217,7 @@ check(stats.sessions == 1 and fake.sessions[1].book_id == 99, "sync: added book'
 st.data.links.md5unk = { book_id = 12345, title = "gone" }
 stats = sync:run()
 check(#stats.missing == 1 and st.data.links.md5unk == nil, "sync: link to a removed book forgotten")
--- a session rejected: the ones before it are kept, it and later ones retried
+-- a session refused: the rest goes on, and Sync now tries it again
 w = SQ3.open(dbpath)
 addRows(2, { {10, 40000, 120, 200}, {20, 50000, 120, 200} })
 w:close()
@@ -209,11 +226,17 @@ sync = Sync:new{ api = fake, state = st, db = db, local_books = local_books, dev
 fake.sessions = {}
 fake.fail_session_at = 2
 stats = sync:run()
-check(stats.sessions == 1 and st.data.sent.md5pira == T0 + 40120, "sync: stops at a rejected session")
+check(stats.sessions == 1 and #st.data.refused.md5pira == 1 and stats.refused[1] == "Piranesi",
+    "refused: kept apart and reported")
 fake.fail_session_at = nil
 fake.sessions = {}
 stats = sync:run()
-check(stats.sessions == 1 and fake.sessions[1].started_at == Sync.iso(T0 + 50000), "sync: rejected one retried")
+check(stats.sessions == 0 and #stats.refused == 1, "refused: quiet syncs leave it")
+sync.recheck = true
+stats = sync:run()
+check(stats.sessions == 1 and fake.sessions[1].started_at == Sync.iso(T0 + 50000) and #stats.refused == 0
+    and st.data.refused.md5pira == nil, "refused: sent again at Sync now")
+sync.recheck = nil
 fake.list_ok = false
 local res, err = sync:run()
 check(res == nil and err == "network_error", "sync: network error reported")
@@ -347,6 +370,97 @@ check(ps and ps.sessions == 1 and #fake.sessions == 2 and fake.sessions[1].start
 check(pst.data.unsure.pos == nil and #sync:pending(pb) == 0, "lost answer: settled")
 w:close(); db:close()
 
+-- other devices, refused sessions and wrong clocks
+do
+    check(Sync.fromIso("2024-02-29T12:34:56Z") == 1709210096 and Sync.fromIso(Sync.iso(T0) .. "") == T0
+        and Sync.fromIso("2025-12-31T23:59:59.123456+00:00") == 1767225599 and Sync.fromIso(nil) == nil, "time: read from Readwise")
+    dbpath = tmp .. "/safety.sqlite3"
+    os.remove(dbpath)
+    w = SQ3.open(dbpath)
+    w:exec([[CREATE TABLE book (id integer PRIMARY KEY, title text, authors text, pages integer, md5 text, last_open integer);
+      CREATE TABLE page_stat_data (id_book integer, page integer, start_time integer, duration integer, total_pages integer);
+      INSERT INTO book VALUES (1, 'Dune', 'Frank Herbert', 100, 'safe', 1), (2, 'Piranesi', 'Susanna Clarke', 100, 'safe2', 1);]])
+    addRows(1, { {1, 0, 60}, {2, 60, 60}, {10, 7200, 90}, {20, 14400, 90} })
+    addRows(2, { {1, 0, 90} })
+    db = Stats.open(dbpath)
+    local srv
+    local api = {}
+    local function server() srv = { got = {}, lists = 0, posts = 0 } end
+    function api:listBooks() return true, { { id = 2, title = "Dune", author = "Frank Herbert", status = "currently_reading" },
+        { id = 4, title = "Piranesi", author = "Susanna Clarke", status = "currently_reading" } } end
+    function api:listSessions(ids, after)
+        srv.lists, srv.ids, srv.after = srv.lists + 1, ids, after
+        if srv.list_fails then return false, "network_error" end
+        return true, srv.got
+    end
+    function api:updateBooks(items) return true, items end
+    function api:createSessions(items)
+        srv.posts = srv.posts + 1
+        local out = {}
+        for i, it in ipairs(items) do
+            if it.started_at == srv.bad and srv.whole then return false, "http_error", {}, 400 end
+            if it.started_at == srv.bad then out[i] = { status = "error", error = "invalid" }
+            else table.insert(srv.got, it) out[i] = { status = "created" } end
+        end
+        return true, out
+    end
+    local list = { { md5 = "safe", file = "/b/dune.epub", title = "Dune", authors = "Frank Herbert", isbns = {}, percent = 0.2 },
+        { md5 = "safe2", file = "/b/pira.epub", title = "Piranesi", authors = "Susanna Clarke", isbns = {}, percent = 0.01 } }
+    local function run(state, now, recheck)
+        return Sync:new{ api = api, state = state, db = db, local_books = list, now = now or T0 + 99999, recheck = recheck }:run()
+    end
+    local function fresh() local d = store() d:saveSetting("since", 0) return d end
+
+    server()
+    local one, two = fresh(), fresh()
+    check(run(one).sessions == 4 and srv.lists == 1 and #srv.ids == 2, "devices: one lookup for all books")
+    check(run(two).sessions == 0 and #srv.got == 4, "devices: shared statistics aren't sent twice")
+    check(two.data.sent.safe == T0 + 14490, "devices: what another one sent is remembered")
+    local lists = srv.lists
+    run(two)
+    check(srv.lists == lists, "devices: no lookup when there's nothing new")
+    -- the other device sent the reading up to the middle of a session
+    server()
+    srv.got = { { book_id = 2, started_at = Sync.iso(T0), ended_at = Sync.iso(T0 + 60), origin = "api" } }
+    run(fresh())
+    check(#srv.got == 5 and srv.got[2].started_at == Sync.iso(T0 + 60) and srv.got[2].ended_at == Sync.iso(T0 + 120),
+        "devices: only the rest is sent")
+    server()
+    srv.got = { { book_id = 2, started_at = Sync.iso(T0), ended_at = Sync.iso(T0 + 9000), origin = "kindle" },
+        { book_id = 2, started_at = Sync.iso(T0), origin = "bookwise" } }
+    check(run(fresh()).sessions == 4, "devices: Readwise's own sessions don't hold back reading")
+    server()
+    srv.list_fails = true
+    check(run(fresh()) == nil and srv.posts == 0, "devices: nothing sent if it can't be checked")
+
+    for _, whole in ipairs({ false, true }) do
+        local name = whole and "refused (whole request): " or "refused: "
+        server()
+        srv.bad, srv.whole = Sync.iso(T0 + 7200), whole
+        local rst = fresh()
+        local rs = run(rst)
+        check(rs and rs.sessions == 3 and rs.refused[1] == "Dune" and rst.data.sent.safe == T0 + 14490, name .. "the others are sent")
+        local got = #srv.got
+        for _ = 1, Sync.REFUSED_TRIES do rs = run(rst, nil, true) end
+        check(rs.sessions == 0 and #srv.got == got and rs.given_up[1] == "Dune" and #rs.refused == 0 and rst.data.refused.safe == nil,
+            name .. "given up after a few tries, and said so")
+    end
+
+    server()
+    addRows(1, { {30, 400 * 86400, 90} })
+    local fst = fresh()
+    local fs = run(fst)
+    check(fs.sessions == 4 and fs.future[1] == "Dune" and #fs.future == 1 and fst.data.sent.safe == T0 + 14490, "clock: reading from the future waits")
+    addRows(1, { {21, 50000, 90} })
+    check(run(fst).sessions == 1, "clock: reading after it is sent")
+    fst.data.sent.safe = T0 + 400 * 86400 + 90 -- as an older version left it
+    addRows(1, { {22, 60000, 90} })
+    check(run(fst).sessions == 1 and #srv.got == 6 and fst.data.sent.safe == T0 + 60090, "clock: recovers when one was sent before")
+    server()
+    check(run(fresh(), 86400).sessions == 0 and srv.posts == 0, "clock: nothing sent while it's reset to 1970")
+    w:close(); db:close()
+end
+
 -- which page a Readwise position is on
 do
     local all, rounded = true, true
@@ -410,6 +524,7 @@ do
     function api:listBooks() local out = {} for i, x in ipairs(lib) do out[i] = x end return true, out end
     function api:getBook(id) for _, x in ipairs(lib) do if x.id == id then return true, x end end return true, nil end
     function api:createBooks() return true, { { status = "error" } } end
+    function api:listSessions() return true, {} end
     function api:updateBooks(items) local r = {} for i, it in ipairs(items) do table.insert(srv.updates, it) r[i] = { status = "updated" } end return true, r end
     function api:createSessions(items) local r = {} for i, it in ipairs(items) do table.insert(srv.sessions, it) r[i] = { status = "created" } end return true, r end
     function api:createUpload(name, size)
@@ -829,21 +944,103 @@ do
     local items = {}
     ui.readwisebooks:addToMainMenu(items) ui.readwise:addToMainMenu(items)
     local top = texts(items.readwise.sub_item_table)
-    check(items.readwisebooks == nil and items.readwise.text == "Readwise" and table.concat(top, "|", 1, 8)
-        == "Sync now|Sync articles only|Sync books only|Browse|Current document|Open Readwise folder|Match books|Check for updates"
-        and top[9] == "Settings" and top[10]:find("^Books") and #top == 10, "menu: one for both")
-    local set = items.readwise.sub_item_table[9].sub_item_table
+    check(items.readwisebooks == nil and items.readwise.text == "Readwise" and table.concat(top, "|", 1, 9)
+        == "Sync now|Sync articles only|Sync books only|Browse|Current document|Open Readwise folder|Match books|Duplicate EPUBs|Check for updates"
+        and top[10] == "Settings" and top[11]:find("^Books") and #top == 11, "menu: one for both")
+    local set = items.readwise.sub_item_table[10].sub_item_table
     check(table.concat(texts(set), "|") == "Access token (set)|Test connection|Articles|Books" and #set[3].sub_item_table >= 9
         and texts(set[3].sub_item_table)[1] == "Locations to download" and #set[4].sub_item_table == 6, "menu: settings of both")
     local only = {}
     setmetatable({ ui = {} }, { __index = Books }):addToMainMenu(only)
-    check(only.readwisebooks.text == "Readwise Books" and #only.readwisebooks.sub_item_table == 4, "menu: only Readwise Books")
+    check(only.readwisebooks.text == "Books to Readwise" and #only.readwisebooks.sub_item_table == 4, "menu: only Books to Readwise")
     only = {}
     setmetatable({ ui = {}, lib = ui.readwise.lib }, { __index = Reader }):addToMainMenu(only)
-    check(only.readwise.text == "Readwise Reader" and #only.readwise.sub_item_table == 6, "menu: only Readwise Reader")
+    check(only.readwise.text == "Readwise Reader" and #only.readwise.sub_item_table == 7, "menu: only Readwise Reader")
     only = {}
     setmetatable({ ui = { readwise = {} } }, { __index = Books }):addToMainMenu(only)
     check(only.readwisebooks ~= nil, "menu: with an older Readwise Reader")
+    -- KOReader names the plugin after its folder
+    local foreign = {}
+    local renamed = setmetatable({ ui = { bookstoreadwise = ui.readwisebooks, readwisebooks = foreign } }, { __index = Reader })
+    check(renamed:books() == ui.readwisebooks, "menu: found under the new folder's name")
+    check(setmetatable({ ui = { readwisebooks = foreign } }, { __index = Reader }):books() == nil, "menu: another author's plugin isn't taken for ours")
+    local later = {}
+    package.loaded["ui/uimanager"].scheduleIn = function(_, _s, f) table.insert(later, f) end
+    local new_ui = { menu = { registerToMainMenu = function() end } }
+    local inst = setmetatable({ ui = new_ui }, { __index = Books })
+    inst:init()
+    check(new_ui.readwisebooks == inst and #later == 1, "init: an older Readwise Reader finds it")
+
+    -- Match books, with a book in each state (one that isn't matched crashed it up to 1.16.0)
+    local old_links = store2:readSetting("links")
+    store2:saveSetting("links", { m1 = { book_id = 5, title = "Lantern Street" }, m2 = { skip = true } })
+    local matcher = setmetatable({ ui = {}, newSync = function() return { books = function() return {
+        { md5 = "m1", title = "Lantern Street", file = "/b/1.epub", isbns = {} }, { md5 = "m2", title = "Far Harbour", file = "/b/2.epub", isbns = {} },
+        { md5 = "m3", file = "/b/The Baker's Umbrella.epub", isbns = {} } } end } end }, { __index = Books })
+    local opened, match_err = pcall(matcher.showMatches, matcher)
+    local rows = {}
+    for _, it in ipairs(opened and shown[#shown].item_table or {}) do table.insert(rows, it.text .. "=" .. it.mandatory) end
+    check(table.concat(rows, "|") == "Lantern Street=✓|Far Harbour=not synced|The Baker's Umbrella.epub=not matched",
+        "match books: matched, not synced and not matched " .. tostring(match_err or ""))
+    local want = { "Match to a different book…|Unmatch|Don't sync this book", "Sync this book",
+        "Choose from my Readwise Books library…|Add to Readwise Books|Don't sync this book" }
+    for i, it in ipairs(opened and shown[#shown].item_table or {}) do
+        local tapped, tap_err = pcall(it.callback)
+        local names = {}
+        for _, row in ipairs(tapped and shown[#shown].buttons or {}) do table.insert(names, row[1].text) end
+        check(table.concat(names, "|") == want[i], "match books: tapping book " .. i .. " " .. tostring(tap_err or ""))
+    end
+    store2:saveSetting("links", old_links)
+
+    -- moving to the new folder, with settings and what was sent
+    local home = tmp .. "/move/plugins"
+    os.execute(string.format("rm -rf '%s/move' && mkdir -p '%s' && cp -R '%s' '%s/readwisebooks.koplugin'", tmp, home, plugin, home))
+    local settings_file = sdir .. "/readwisebooks.lua"
+    local function settingsNow() local fh = io.open(settings_file, "rb") local c = fh:read("*a") fh:close() return c end
+    store2:saveSetting("sent", { auto = { 1, 2, 3 } }) store2:flush()
+    local was = settingsNow()
+    local first = package.loaded["booksfolder"]
+    package.loaded["booksfolder"] = nil
+    local old_path = package.path
+    package.path = home .. "/readwisebooks.koplugin/?.lua;" .. package.path
+    local Moved = dofile(home .. "/readwisebooks.koplugin/main.lua")
+    local dev, asked = package.loaded["device"], {}
+    package.loaded["ui/uimanager"].askForRestart = function(_, t) table.insert(asked, t) end
+    dev.canRestart = function() return true end
+    setmetatable({ ui = {} }, { __index = Moved }):checkFolder()
+    check(#asked == 1 and asked[1]:find("now called Books to Readwise", 1, true) and lfs.attributes(home .. "/bookstoreadwise.koplugin/main.lua")
+        and not lfs.attributes(home .. "/readwisebooks.koplugin"), "move: folder renamed, asks for a restart")
+    setmetatable({ ui = {} }, { __index = Moved }):checkFolder()
+    check(#asked == 1, "move: asks once")
+    package.loaded["booksfolder"] = nil
+    package.path = home .. "/bookstoreadwise.koplugin/?.lua;" .. old_path
+    local Again = dofile(home .. "/bookstoreadwise.koplugin/main.lua")
+    Again.store = nil
+    local n_before = #shown
+    setmetatable({ ui = {} }, { __index = Again }):checkFolder()
+    local kept = LuaSettings:open(settings_file)
+    check(settingsNow() == was and #kept:readSetting("sent").auto == 3 and kept:readSetting("token") == "x" and #asked == 1 and #shown == n_before,
+        "move: settings and sent sessions the same after the restart")
+    -- on a device that can't restart KOReader
+    os.rename(home .. "/bookstoreadwise.koplugin", home .. "/readwisebooks.koplugin")
+    package.loaded["booksfolder"] = nil
+    package.path = home .. "/readwisebooks.koplugin/?.lua;" .. old_path
+    dev.canRestart = function() return false end
+    setmetatable({ ui = {} }, { __index = dofile(home .. "/readwisebooks.koplugin/main.lua") }):checkFolder()
+    check(#asked == 1 and shown[#shown].text:find("close KOReader and open it again", 1, true), "move: on Android, asks to close and open it")
+    -- a second copy, and an old one that was set aside
+    check(dofile(plugin .. "/main.lua").disabled == true, "two copies: the second one doesn't load")
+    first.aside = tmp .. "/move/aside"
+    os.execute("mkdir -p '" .. first.aside .. "/sub'")
+    inst:checkFolder()
+    local q = shown[#shown]
+    check(q.kind == "confirm" and q.text:find("move/aside", 1, true) and lfs.attributes(tmp .. "/move/aside"), "set aside: asks before deleting")
+    q.ok_callback()
+    check(not lfs.attributes(tmp .. "/move/aside"), "set aside: deleted after Yes")
+    local count_now = #shown
+    inst:checkFolder()
+    check(#shown == count_now, "set aside: asks once")
+    package.path = old_path
 
     local order = {}
     ui.readwise.updateCollections = function() end
@@ -856,7 +1053,7 @@ do
     ui.readwisebooks.newSync = function() return { run = function() table.insert(order, "books")
         if ui.books_fail then return nil, ui.books_fail end
         return { sessions = 2, books = 1, highlights = 4, matched = 0, shelved = 0, added = {}, add_failed = {}, uploaded = {}, processing = {}, upload_failed = {},
-            locked = {}, unreadable = {}, too_large = {}, placed = {}, missing = {}, unmatched = {} } end } end
+            locked = {}, unreadable = {}, too_large = {}, placed = {}, refused = {}, given_up = {}, future = {}, missing = {}, unmatched = {} } end } end
     shown = {}
     package.loaded["ui/uimanager"].show = function(_, x) table.insert(shown, x) end
     ui.readwise:onReadwiseSync()

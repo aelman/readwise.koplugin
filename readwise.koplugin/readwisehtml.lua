@@ -138,6 +138,12 @@ function Html.relativeSizes(html)
     end)
 end
 
+--- Estimated reading time in minutes, the same number Reader shows; nil when there are no words.
+function Html.readingMinutes(word_count)
+    if type(word_count) ~= "number" or word_count < 1 then return nil end
+    return math.ceil(word_count / 265)
+end
+
 --- Build the article page.
 -- @param images optional function(cleaned_html) -> html with local images; without it images are removed
 function Html.build(entry, html_content, images)
@@ -148,9 +154,8 @@ function Html.build(entry, html_content, images)
     if entry.site_name and entry.site_name ~= "" and entry.site_name ~= entry.author then
         table.insert(meta, escape(entry.site_name))
     end
-    if entry.word_count then
-        table.insert(meta, string.format("%d min", math.max(1, math.floor(entry.word_count / 230 + 0.5))))
-    end
+    local minutes = Html.readingMinutes(entry.word_count)
+    if minutes then table.insert(meta, minutes .. " min") end
     local source = entry.source_url or entry.url
     local parts = {
         '<?xml version="1.0" encoding="UTF-8"?>\n',

@@ -5,6 +5,7 @@ Has no UI code, so it can be tested outside KOReader.
 @module readwise.sync
 ]]
 
+local Epubs = require("readwiseepubs")
 local Html = require("readwisehtml")
 local Images = require("readwiseimages")
 local lfs = require("libs/libkoreader-lfs")
@@ -20,12 +21,18 @@ Sync.LOCATION_NAMES = { new = "Inbox", later = "Later", shortlist = "Shortlist",
 -- @param api  readwiseapi instance
 -- @param opts { is_open = function(path) -> bool, delete_file = function(path),
 --   is_used = function(path) -> bool,
---   uploads = function() -> list of { title, file }: EPUBs on this device that the Readwise Books
+--   uploads = function() -> list of { title, file }: EPUBs on this device that the Books to Readwise
 --     plugin uploaded, or found in Readwise already (so they aren't downloaded again next to the original),
+--   epubs = function() -> list of all EPUBs on this device (see readwiseepubs), each with { file, size,
+--     title, authors, open, opened, last_read, highlights },
+--   same_content = function(a, b) -> true if two of those are the same file,
 --   set_cover = function(doc_path, data, ext, info) -> "set", file_size | "exists" | nil (nil = failed);
 --     data = nil draws a placeholder instead of the image;
---     info = { title, site, author, replace = replace any existing cover (ours from 1.2/1.3),
+--     info = { title, site, author, minutes = reading time,
+--              replace = replace any existing cover (ours from 1.2/1.3),
 --              ours_size = replace an existing cover only if it has this size (the one we wrote) },
+--   stamp_cover = function(doc_path, minutes, ours_size) -> new file size, or nil: adds the reading
+--     time to a cover we drew before,
 --   move_file = function(from, to) -> true if the file was moved with KOReader's data for it,
 --   files_moved = function(list of { from, to }) } called after a batch of moves
 function Sync:new(lib, api, opts)
@@ -38,7 +45,11 @@ function Sync:new(lib, api, opts)
         is_used = opts.is_used or function() return false end,
         delete_file = opts.delete_file or function(path) os.remove(path) end,
         set_cover = opts.set_cover,
+        stamp_cover = opts.stamp_cover,
         uploads = opts.uploads or function() return {} end,
+        epubs = opts.epubs or function() return {} end,
+        same_content = opts.same_content or function() return false end,
+        canonical = opts.canonical or function(path) return path end,
         move_file = opts.move_file or os.rename,
         files_moved = opts.files_moved or function() end,
     }, self)
@@ -183,6 +194,7 @@ Sync.COVER_MAX_BYTES = 2 * 1024 * 1024
 -- entry.cover_noimage: the preview image URL that turned out unusable ("" = there was none), so
 -- the placeholder stays until Readwise has a different image.
 -- entry.cover_size: size of the cover file we wrote, to tell it from one you chose later.
+-- entry.cover_minutes: the reading time on the cover; nil = none yet, false = it can't be added.
 Sync.COVER_VERSION = 2
 Sync.COVER_PLACEHOLDER = 3
 Sync.COVER_TRIES = 3
@@ -218,6 +230,22 @@ function Sync:needsCover(entry)
     return true -- nil, 0 (before placeholders) or 1 (plain image)
 end
 
+--- Is the reading time still missing on a cover we drew (before 1.16.0, or before Readwise knew it)?
+function Sync:needsTime(entry)
+    return self.stamp_cover ~= nil and entry.cover_minutes == nil and entry.cover_size ~= nil
+        and self:wantCover(entry) and Html.readingMinutes(entry.word_count) ~= nil and fileExists(entry.file)
+end
+
+--- Add the reading time to the cover that's there, without fetching the image again.
+-- @return true if it was added
+function Sync:addTime(entry)
+    local minutes = Html.readingMinutes(entry.word_count)
+    local size = self.stamp_cover(entry.file, minutes, entry.cover_size)
+    entry.cover_minutes = size and minutes or false
+    if size then entry.cover_size = size end
+    return size ~= nil
+end
+
 --- Set the cover: Readwise's preview image with the title, or a placeholder with the
 -- title when there's no usable image. Records the outcome in entry.cover; a custom cover
 -- you chose yourself is kept and counts as done.
@@ -248,7 +276,9 @@ function Sync:fetchCover(entry)
         end
     end
     if not data and entry.cover == Sync.COVER_PLACEHOLDER then return false end -- nothing better yet
+    local minutes = Html.readingMinutes(entry.word_count)
     local res, size = self.set_cover(entry.file, data, ext, {
+        minutes = minutes,
         title = entry.title, site = entry.site_name, author = entry.author,
         -- replace a cover of ours: any from 1.2/1.3, or the one whose size we recorded
         replace = entry.cover == 1 or entry.cover == Sync.COVER_VERSION,
@@ -257,15 +287,14 @@ function Sync:fetchCover(entry)
     if res == "set" or res == "exists" then
         entry.cover = res == "set" and not data and Sync.COVER_PLACEHOLDER or Sync.COVER_VERSION
         entry.cover_size = res == "set" and size or nil
+        entry.cover_minutes = res == "set" and minutes or nil
         if data then entry.cover_tries, entry.cover_noimage = nil, nil end
         return res == "set"
     end
     return false
 end
 
-local function plainTitle(title)
-    return (tostring(title or ""):lower():gsub("[^%w\128-\255]", ""))
-end
+local plainTitle = Epubs.plain
 
 --- Are unfinished EPUBs downloaded from every location?
 function Sync:wantsAnyEpub()
@@ -305,7 +334,7 @@ function Sync:downloadUnfinishedEpubs(stats, progress)
             if type(doc.parent_id) ~= "string" and doc.location ~= "archive" and progress_there < 0.99 then
                 if cap and listed >= cap then return "stop" end
                 local entry = self.lib:upsertFromApi(doc)
-                local missing = not fileExists(entry.file) and not self:isOwnUpload(entry)
+                local missing = not fileExists(entry.file) and not self:findCopy(entry)
                 -- Readwise has no file for some; the shelves are only looked up when there's
                 -- something to download
                 local wanted = not missing
@@ -348,6 +377,79 @@ function Sync:isOwnUpload(entry)
     return self.own_uploads[plainTitle(entry.title)] == true
 end
 
+--- The file of another copy of this EPUB on the device: your own, or the download of the same book
+-- saved to Readwise twice. nil if there's none.
+function Sync:findCopy(entry)
+    if entry.category ~= "epub" then return nil end
+    if fileExists(entry.copy) then return entry.copy end
+    entry.copy = nil
+    if self:isOwnUpload(entry) then
+        for _, up in ipairs(self.uploads()) do
+            if fileExists(up.file) and plainTitle(up.title) == plainTitle(entry.title) then return up.file end
+        end
+    end
+    self.all_epubs = self.all_epubs or self.epubs()
+    local book = { title = entry.title, authors = entry.author }
+    local mine = entry.file and self.canonical(entry.file)
+    for _, e in ipairs(self.all_epubs) do
+        if e.file ~= mine and Epubs.sameBook(book, e) and fileExists(e.file) then return e.file end
+    end
+    return nil
+end
+
+--- Books with more than one EPUB on the device, best copy first (see Epubs.rank). Copies this
+-- plugin downloaded have `id`, their document's.
+function Sync:duplicateEpubs()
+    local list, by_file = self.epubs(), {}
+    self.all_epubs = list
+    for id, entry in pairs(self.lib:allDocs()) do
+        if entry.category == "epub" and fileExists(entry.file) then
+            by_file[self.canonical(entry.file) or entry.file] = id
+        end
+    end
+    for _, e in ipairs(list) do
+        e.id = by_file[e.file]
+        local entry = e.id and self.lib:getDoc(e.id)
+        if entry then e.title, e.authors = entry.title, entry.author or e.authors end
+    end
+    local groups = Epubs.groups(list, self.same_content)
+    for _, group in ipairs(groups) do Epubs.rank(group) end
+    return groups
+end
+
+--- Delete one copy of a book, remembering for its document which copy is there instead (so it
+-- isn't downloaded again while that one exists).
+-- @return true if it's gone
+function Sync:removeCopy(copy, kept)
+    local entry = copy.id and self.lib:getDoc(copy.id)
+    if entry then
+        self:removeLocal(entry)
+        entry.copy = kept.file
+    else
+        self.delete_file(copy.file)
+    end
+    return not fileExists(copy.file)
+end
+
+--- Delete downloads of books the device has another copy of, if they were never opened. The rest
+-- is yours to decide (see the plugin's Duplicate EPUBs).
+-- @return number removed, number of books that still have more than one copy
+function Sync:removeUnusedCopies()
+    local removed, left = 0, 0
+    for _, group in ipairs(self:duplicateEpubs()) do
+        local remaining = #group
+        for i = #group, 2, -1 do -- the first one stays
+            local copy = group[i]
+            if copy.id and not copy.opened and not copy.open and self:removeCopy(copy, group[1]) then
+                removed, remaining = removed + 1, remaining - 1
+            end
+        end
+        if remaining > 1 then left = left + 1 end
+    end
+    if removed > 0 then self.lib:flush() end
+    return removed, left
+end
+
 --- Delete a document's local file and images.
 function Sync:removeLocal(entry)
     if entry.file then
@@ -358,6 +460,7 @@ function Sync:removeLocal(entry)
     entry.images = nil
     -- the cover lives with KOReader's data for the file, which is deleted with it
     entry.cover, entry.cover_size, entry.cover_tries, entry.cover_noimage = nil, nil, nil, nil
+    entry.cover_minutes = nil
 end
 
 local function writeFile(path, data)
@@ -728,6 +831,7 @@ function Sync:syncAll(progress)
     local backfill_until = os.time() + (self.backfill_seconds or 300)
     stats.images = 0
     stats.covers = 0
+    stats.times = 0
     local last_sync = self.lib:get("last_sync")
 
     -- 0. Unfinished EPUBs from any location
@@ -763,8 +867,8 @@ function Sync:syncAll(progress)
                     end
                     if is_doc then
                         local entry = self.lib:upsertFromApi(doc)
-                        if not fileExists(entry.file) and self:isOwnUpload(entry) then
-                            logger.dbg("Readwise: uploaded from this device, not downloaded", entry.id)
+                        if not fileExists(entry.file) and self:findCopy(entry) then
+                            logger.dbg("Readwise: already on this device, not downloaded", entry.id)
                         elseif not fileExists(entry.file) then
                             count = count + 1
                             if progress(string.format("%s: downloading %d\n%s", name, count, entry.title)) == false then
@@ -840,6 +944,12 @@ function Sync:syncAll(progress)
                     return nil, "aborted"
                 end
                 if self:fetchCover(entry) then stats.covers = stats.covers + 1 end
+            elseif self:needsTime(entry) then
+                n = n + 1
+                if n % 5 == 1 and progress(string.format("Adding reading times to covers\n%s", entry.title)) == false then
+                    return nil, "aborted"
+                end
+                if self:addTime(entry) then stats.times = stats.times + 1 end
             end
         end
         self.lib:flush()
@@ -877,6 +987,12 @@ function Sync:syncAll(progress)
 
     -- 3. A folder for each location: move what's in another one
     stats.sorted = self:sortIntoFolders(nil, progress)
+
+    -- 4. One copy of each EPUB
+    if self.lib:get("include_pdf_epub") then
+        if progress("Looking for duplicate EPUBs…") == false then return stats end
+        stats.copies_removed, stats.duplicates = self:removeUnusedCopies()
+    end
     return stats
 end
 

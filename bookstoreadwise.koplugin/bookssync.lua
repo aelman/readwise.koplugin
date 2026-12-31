@@ -8,6 +8,7 @@ State (a LuaSettings-like store with readSetting/saveSetting/flush):
   since  = send only sessions that started after this (nil until you choose)
   positions = { [md5] = Readwise Books' position (0-1) this device last sent or saw }
   unsure = { [md5] = { {started, ended}, ... } } sent without getting an answer
+  refused = { [md5] = { {item, tries}, ... } } sessions Readwise refused, to try again
   jumps  = { [md5] = { {time, percent}, ... } } jumps to a position from Readwise
   shelved = { [md5] = "finished" } once marked finished, so it's done only once
   uploads = { [md5] = { state, id, title, file, tries, lost, wait_until } } EPUBs sent to
@@ -29,8 +30,25 @@ local Stats = require("booksstats")
 local Sync = {}
 Sync.__index = Sync
 
+Sync.FUTURE_SLACK = 600        -- reading dated further ahead than this had a wrong clock
+Sync.EARLIEST_NOW = 1735689600 -- 2025: a clock before this was reset
+Sync.REFUSED_TRIES = 3         -- times a refused session is sent again, at Sync now
+
 local function iso(t) return os.date("!%Y-%m-%dT%H:%M:%SZ", t) end
 Sync.iso = iso
+
+--- Seconds for Readwise's UTC time "YYYY-MM-DDTHH:MM:SS…", or nil.
+local function fromIso(text)
+    local y, mo, d, h, mi, sec = tostring(text):match("^(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)")
+    if not y then return nil end
+    y, mo, d = tonumber(y), tonumber(mo), tonumber(d)
+    -- days since 1970, with years that start in March
+    if mo <= 2 then y, mo = y - 1, mo + 12 end
+    local days = 365 * y + math.floor(y / 4) - math.floor(y / 100) + math.floor(y / 400)
+        + math.floor((153 * (mo - 3) + 2) / 5) + d - 719469
+    return days * 86400 + h * 3600 + mi * 60 + sec
+end
+Sync.fromIso = fromIso
 
 --- @param opts { api, state, db (statistics db or nil), local_books = list of
 --   { md5, file, title, authors, isbns, complete }, device = { type, vendor, model }, now,
@@ -43,7 +61,9 @@ function Sync:new(opts)
     local o = setmetatable({}, self)
     for k, v in pairs(opts) do o[k] = v end
     o.now = o.now or os.time()
-    for _, key in ipairs{ "links", "sent", "shelved", "positions", "unsure", "jumps", "uploads",
+    o.recorded = {} -- [md5] = sessions Readwise has, see fetchRecorded
+    o.future = {}   -- [md5] = true if there's reading dated in the future, see pending
+    for _, key in ipairs{ "refused", "links", "sent", "shelved", "positions", "unsure", "jumps", "uploads",
             "reader_docs", "file_positions", "highlights" } do
         if type(o.state:readSetting(key)) ~= "table" then o.state:saveSetting(key, {}) end
     end
@@ -80,13 +100,38 @@ function Sync:books()
     return out
 end
 
---- Sessions of `book` not sent yet.
+--- Is this moment within a session Readwise has already?
+local function isRecorded(recorded, time)
+    for _, r in ipairs(recorded or {}) do
+        if time >= r.started and time < r.ended then return true end
+    end
+    return false
+end
+
+--- Sessions of `book` not sent yet. Leaves out reading dated in the future, and reading that
+-- another device sent, once fetchRecorded has looked for that.
+-- @return sessions; and if all there was is in Readwise already, the time it goes up to
 function Sync:pending(book)
     if not self.db then return {} end
     -- "- 1": a page that starts the second the last session ended isn't sent yet
     local sent = self:get("sent")[book.md5] or 0
+    local latest = self.now + Sync.FUTURE_SLACK
+    -- something was sent while the clock was wrong: look at all reading again (what Readwise
+    -- has isn't sent twice)
+    if sent > latest then sent = 0 end
     local after = math.max(self:get("since") or 0, sent - 1)
-    local rows = Stats.rows(self.db, book.stats_id, after)
+    local rows, covered_to, last_covered = {}, nil, false
+    self.future[book.md5] = nil
+    for _, row in ipairs(Stats.rows(self.db, book.stats_id, after)) do
+        if row.start_time > latest or self.now < Sync.EARLIEST_NOW then
+            self.future[book.md5] = true
+        elseif isRecorded(self.recorded[book.md5], row.start_time) then
+            covered_to, last_covered = math.max(covered_to or 0, row.start_time + row.duration), true
+        else
+            table.insert(rows, row)
+            last_covered = false
+        end
+    end
     -- jumps to a position from Readwise split the reading: the part before ends where you were
     local sessions, first = {}, 1
     local function add(last, percent)
@@ -100,13 +145,110 @@ function Sync:pending(book)
         while rows[last + 1] and rows[last + 1].start_time <= jump.time do last = last + 1 end
         if last >= first then add(last, jump.percent) end
     end
-    add(#rows, book.percent)
+    add(#rows, not last_covered and book.percent or nil)
     -- skip any that overlap one already sent (a session still going on when it was sent)
     local out = {}
     for _, s in ipairs(sessions) do
         if s.started_at > after then table.insert(out, s) end
     end
-    return out
+    return out, #rows == 0 and covered_to or nil
+end
+
+--- Ask Readwise which sessions it has of these books since their first unsent one: another
+-- device with the same reading statistics may have sent them.
+-- @param list { { book, library book }, ... }
+-- @return true, or nil and an error
+function Sync:fetchRecorded(list)
+    local ids, md5s, first = {}, {}, nil
+    for _, pair in ipairs(list) do
+        local b, lb = pair[1], pair[2]
+        local pending = self:pending(b)
+        local start = pending[1] and pending[1].started_at
+        for _, r in ipairs(self.recheck and self:get("refused")[b.md5] or {}) do
+            local t = fromIso(r.item.started_at)
+            start = math.min(start or t, t)
+        end
+        if start then
+            first = math.min(first or start, start)
+            if not md5s[lb.id] then
+                md5s[lb.id] = {}
+                table.insert(ids, lb.id)
+            end
+            table.insert(md5s[lb.id], b.md5)
+        end
+    end
+    if #ids == 0 then return true end
+    -- (a session that started up to a day earlier can reach into this one)
+    local ok, sessions = self.api:listSessions(ids, iso(first - Stats.MAX_LENGTH - 1))
+    if not ok then return nil, sessions end
+    for _, list_of_md5 in pairs(md5s) do
+        for _, md5 in ipairs(list_of_md5) do self.recorded[md5] = {} end
+    end
+    for _, s in ipairs(sessions) do
+        local started, ended = fromIso(s.started_at), fromIso(s.ended_at)
+        -- only what a plugin sent: sessions from Kindle or Readwise's own app are other reading
+        if started and ended and (s.origin == nil or s.origin == "api") then
+            for _, md5 in ipairs(md5s[s.book_id] or {}) do
+                table.insert(self.recorded[md5], { started = started, ended = ended })
+            end
+        end
+    end
+    return true
+end
+
+--- Send sessions. If Readwise refuses a whole request, they go one by one, to find the one
+-- it's about.
+-- @return results in order, as many as were answered; and an error if it broke off
+function Sync:postSessions(items)
+    local ok, res, partial, code = self.api:createSessions(items)
+    if ok then return res end
+    local results = partial or {}
+    if code ~= 400 and code ~= 422 then return results, res end
+    for i = #results + 1, #items do
+        ok, res, partial, code = self.api:createSessions({ items[i] })
+        if ok then
+            results[i] = res[1] or { status = "error" }
+        elseif code == 400 or code == 422 then
+            results[i] = { status = "error", error = res }
+        else
+            return results, res
+        end
+    end
+    return results
+end
+
+local function isIn(result) return result.status == "created" or result.status == "existing" end
+
+--- Send the sessions Readwise refused before once more (at Sync now).
+-- @return true, or nil and an error
+function Sync:retryRefused(b, lb, stats)
+    local refused = self:get("refused")[b.md5]
+    if not refused or not self.recheck then return true end
+    local todo, items = {}, {}
+    for _, r in ipairs(refused) do
+        if not isRecorded(self.recorded[b.md5], fromIso(r.item.started_at)) then
+            r.item.book_id = lb.id
+            table.insert(todo, r)
+            table.insert(items, r.item)
+        end
+    end
+    local results, err = {}, nil
+    if #items > 0 then results, err = self:postSessions(items) end
+    local left, sent, given_up = {}, 0, false
+    for i, r in ipairs(todo) do
+        if results[i] and isIn(results[i]) then
+            sent = sent + 1
+        else
+            if results[i] then r.tries = r.tries + 1 end
+            if r.tries >= Sync.REFUSED_TRIES then given_up = true else table.insert(left, r) end
+        end
+    end
+    self:get("refused")[b.md5] = #left > 0 and left or nil
+    self.state:flush()
+    stats.sessions = stats.sessions + sent
+    if given_up then table.insert(stats.given_up, b.title) end
+    if err then return nil, err end
+    return true, sent
 end
 
 --- How many sessions all books have in total (for the first-sync question).
@@ -214,7 +356,18 @@ function Sync:syncLinked(b, lb, stats, shelf_updates, progress)
     local sent, shelved = self:get("sent"), self:get("shelved")
     local checked, check_err = self:settleUnsure(b, lb)
     if not checked then return nil, check_err end
-    local sessions = self:pending(b)
+    if not self.recorded[b.md5] then
+        local fetched, fetch_err = self:fetchRecorded({ { b, lb } })
+        if not fetched then return nil, fetch_err end
+    end
+    local retried, retry_result = self:retryRefused(b, lb, stats)
+    if not retried then return nil, retry_result end
+    local done = retry_result or 0
+    local sessions, covered_to = self:pending(b)
+    if covered_to then
+        sent[b.md5] = covered_to
+        self.state:flush()
+    end
     if #sessions > 0 then
         if progress(string.format("Sending %d reading sessions\n%s", #sessions, b.title)) == false then
             self.state:flush()
@@ -236,31 +389,36 @@ function Sync:syncLinked(b, lb, stats, shelf_updates, progress)
         for _, s in ipairs(sessions) do table.insert(unsure, { started = s.started_at, ended = s.ended_at }) end
         self:get("unsure")[b.md5] = unsure
         self.state:flush()
-        local sent_ok, res, partial = self.api:createSessions(items)
-        if sent_ok then self:get("unsure")[b.md5] = nil end
-        local results = sent_ok and res or partial or {}
-        local done = 0
+        local results, send_err = self:postSessions(items)
+        if not send_err then self:get("unsure")[b.md5] = nil end
         for i, r in ipairs(results) do
-            if r.status == "created" or r.status == "existing" then
-                sent[b.md5] = sessions[i].ended_at
+            sent[b.md5] = sessions[i].ended_at
+            if isIn(r) then
                 self:get("positions")[b.md5] = items[i].percent_at_end
                 done = done + 1
+                stats.sessions = stats.sessions + 1
             else
-                break -- keep the order: the rest is retried next time
+                -- kept apart, so that it doesn't hold up the reading after it
+                logger.warn("Readwise Books: session refused", items[i].started_at, r.error)
+                local refused = self:get("refused")
+                refused[b.md5] = refused[b.md5] or {}
+                table.insert(refused[b.md5], { item = items[i], tries = 0 })
             end
         end
         self.state:flush()
-        stats.sessions = stats.sessions + done
-        if done > 0 then stats.books = stats.books + 1 end
-        if not sent_ok then return nil, res end
+        if send_err then
+            if done > 0 then stats.books = stats.books + 1 end
+            return nil, send_err
+        end
         if done > 0 and START_SHELVES[lb.status] and self.update_shelves ~= false then
             table.insert(shelf_updates, { id = lb.id, status = "currently_reading",
                 started_reading_at = lb.started_reading_at == nil and iso(sessions[1].started_at) or nil })
             lb.status = "currently_reading"
         end
     end
+    if done > 0 then stats.books = stats.books + 1 end
     if b.complete and self.update_shelves ~= false and lb.status ~= "finished" and not shelved[b.md5] then
-        local last = sent[b.md5] or self.now
+        local last = math.min(sent[b.md5] or self.now, self.now)
         -- replace a currently_reading update queued above
         for i = #shelf_updates, 1, -1 do
             if shelf_updates[i].id == lb.id then table.remove(shelf_updates, i) end
@@ -411,7 +569,7 @@ end
 --- Send one linked book's sessions and shelf change.
 -- @return stats, or nil and an error
 function Sync:sendBook(b, lb)
-    local stats, shelf_updates = { sessions = 0, books = 0, shelved = 0 }, {}
+    local stats, shelf_updates = { sessions = 0, books = 0, shelved = 0, given_up = {} }, {}
     local latest = self:isLatestHere(b, lb)
     local ok, err = self:syncLinked(b, lb, stats, shelf_updates, function() return true end)
     if not ok then return nil, err end
@@ -806,7 +964,7 @@ end
 local function newStats()
     return { sessions = 0, books = 0, shelved = 0, highlights = 0, unmatched = {}, missing = {}, added = {}, add_failed = {},
         uploaded = {}, upload_failed = {}, processing = {}, locked = {}, unreadable = {}, too_large = {},
-        placed = {} }
+        placed = {}, refused = {}, given_up = {}, future = {} }
 end
 
 --- Only upload (or finish uploading) the EPUBs in local_books, sending no reading. Made for a
@@ -877,9 +1035,16 @@ function Sync:run(progress)
     for _, b in ipairs(books) do
         if uploads[b.md5] and uploads[b.md5].state == "processing" then table.insert(stats.processing, b.title) end
     end
-    -- Readwise Reader EPUBs that aren't in Readwise Books yet are added to it
+    -- Readwise Reader EPUBs that aren't in Readwise Books yet are added to it, unless one there
+    -- could be it: then you choose, with Match books
+    local similar = {}
     for _, b in ipairs(books) do
-        if b.from_reader and b.kind == "epub" and not links[b.md5] and #self:pending(b) > 0 then
+        if b.from_reader and b.kind == "epub" and not links[b.md5] then
+            local _lb, how = Match.find(b, library)
+            similar[b.md5] = how == "unsure"
+        end
+        if b.from_reader and b.kind == "epub" and not links[b.md5] and not similar[b.md5]
+                and #self:pending(b) > 0 then
             if progress(string.format("Adding to Readwise Books\n%s", b.title)) == false then return nil, "aborted" end
             local lb, err = self:addToBooks(b, by_id)
             if lb then
@@ -890,6 +1055,15 @@ function Sync:run(progress)
             end
         end
     end
+    -- one request for all books: Readwise allows only 20 of these a minute
+    local linked = {}
+    for _, b in ipairs(books) do
+        local link = links[b.md5]
+        local lb = link and link.book_id and by_id[link.book_id]
+        if lb and lb.status ~= "deleted" then table.insert(linked, { b, lb }) end
+    end
+    local fetched, fetch_err = self:fetchRecorded(linked)
+    if not fetched then return nil, fetch_err end
     local shelf_updates = {}
     for _, b in ipairs(books) do
         local link = links[b.md5]
@@ -897,7 +1071,7 @@ function Sync:run(progress)
         if not link then
             -- Readwise Reader PDFs are synced only when they're in Readwise Books already
             local coming = b.md5 == self.busy or uploads[b.md5] and uploads[b.md5].state == "processing"
-            if not b.from_reader and not coming and #self:pending(b) > 0 then table.insert(stats.unmatched, b) end
+            if (not b.from_reader or similar[b.md5]) and not coming and #self:pending(b) > 0 then table.insert(stats.unmatched, b) end
         elseif link.skip then -- luacheck: ignore 542
             -- not synced
         elseif not lb then
@@ -909,6 +1083,8 @@ function Sync:run(progress)
             local done, err = self:syncLinked(b, lb, stats, shelf_updates, progress)
             if not done then return nil, err end
             if latest and self:syncFilePosition(b) then table.insert(stats.placed, b.title) end
+            if self:get("refused")[b.md5] then table.insert(stats.refused, b.title) end
+            if self.future[b.md5] then table.insert(stats.future, b.title) end
         end
     end
     local up_ok, up_err = self:applyShelves(shelf_updates, stats)
