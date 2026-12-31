@@ -9,6 +9,7 @@ State (a LuaSettings-like store with readSetting/saveSetting/flush):
   positions = { [md5] = Readwise Books' position (0-1) this device last sent or saw }
   unsure = { [md5] = { {started, ended}, ... } } sent without getting an answer
   refused = { [md5] = { {item, tries}, ... } } sessions Readwise refused, to try again
+  stay   = { [md5] = position } you chose not to go there when the Reader plugin asked
   jumps  = { [md5] = { {time, percent}, ... } } jumps to a position from Readwise
   shelved = { [md5] = "finished" } once marked finished, so it's done only once
   uploads = { [md5] = { state, id, title, file, tries, lost, wait_until } } EPUBs sent to
@@ -63,7 +64,7 @@ function Sync:new(opts)
     o.now = o.now or os.time()
     o.recorded = {} -- [md5] = sessions Readwise has, see fetchRecorded
     o.future = {}   -- [md5] = true if there's reading dated in the future, see pending
-    for _, key in ipairs{ "refused", "links", "sent", "shelved", "positions", "unsure", "jumps", "uploads",
+    for _, key in ipairs{ "refused", "links", "sent", "shelved", "positions", "unsure", "jumps", "stay", "uploads",
             "reader_docs", "file_positions", "highlights" } do
         if type(o.state:readSetting(key)) ~= "table" then o.state:saveSetting(key, {}) end
     end
@@ -478,7 +479,10 @@ function Sync:newerPosition(b, lb, percent)
     local unchanged = base and math.abs(remote - base) < math.min(0.005, gap)
     if unchanged then return nil end
     positions[b.md5] = remote
+    local stay = self:get("stay")[b.md5]
+    self:get("stay")[b.md5] = nil
     self.state:flush()
+    if stay and math.abs(remote - stay) < gap then return nil end
     -- not started, or finished: no place to go to
     if remote <= 0.01 or remote >= 0.99 or not percent then return nil end
     -- never compared before: reading here that wasn't sent yet is probably newer

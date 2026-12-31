@@ -413,6 +413,11 @@ do
     addRows(1, { {404, 5000, 90, 1336} })
     lsync.now, file.percent = T0 + 5100, 0.3024
     check(send(long) == 1, "long book: after staying, reading here is sent")
+    -- "Stay here" in the Reader plugin's question
+    long.progress = 0.38
+    lst.data.stay.long = 0.38
+    check(lsync:newerPosition(book, long, 0.3024) == nil and lst.data.positions.long == 0.38 and lst.data.stay.long == nil,
+        "long book: not asked twice about a place you turned down")
     -- real reading, further back
     long.progress = 0.4
     addRows(1, { {405, 9000, 60, 1336}, {406, 9060, 60, 1336}, {407, 9120, 60, 1336}, {408, 9180, 60, 1336}, {409, 9240, 60, 1336} })

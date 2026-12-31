@@ -633,6 +633,13 @@ function Sync.placeGap(pages)
     return math.min(0.02, math.max(0.0005, 2.5 / pages))
 end
 
+--- The smallest move (0-1) that counts as turning a page: half a page, or 0.5% in a short
+-- document.
+function Sync.turnGap(pages)
+    if not pages or pages < 1 then return 0.005 end
+    return math.min(0.005, math.max(0.0001, 0.5 / pages))
+end
+
 --- Reader's position, if it changed somewhere else since this device last knew it.
 -- `entry.progress_base` is the last Reader position this device sent, applied or asked
 -- about, so each new position is reported once.
@@ -681,6 +688,21 @@ function Sync:sendPosition(entry, fetched, pages)
     return true
 end
 
+Sync.POSITION_CHECKS = 10 -- positions looked up before sending, at most (Readwise allows 20 a minute)
+
+--- Has someone read further on in Reader, or on another device, than the queued position?
+-- Then it isn't sent, and you're asked when you open the document here.
+-- @return Reader's position, or nil to go ahead (also when it can't be looked up)
+function Sync:furtherInReader(item)
+    local entry, queued = self.lib:getDoc(item.id), item.fields.reading_progress
+    if not queued or not entry or not entry.progress_base then return nil end
+    local there = self.api:getProgress(item.id)
+    if there and there < 0.99 and there > queued + 0.0005 and math.abs(there - entry.progress_base) >= 0.0005 then
+        return there
+    end
+    return nil
+end
+
 --- Send queued updates and highlights.
 -- @return sent_count, err (err is set when we stopped because of a network problem)
 function Sync:flushQueue()
@@ -688,9 +710,20 @@ function Sync:flushQueue()
     local remaining = {}
     local sent = 0
     local stop_err
+    local checks = 0
     for _, item in ipairs(queue) do
+        if not stop_err and item.op == "update" and item.fields.reading_progress and checks < Sync.POSITION_CHECKS then
+            checks = checks + 1
+            local there = self:furtherInReader(item)
+            if there then
+                item.fields.reading_progress = nil
+                self.lib:getDoc(item.id).reading_progress = there
+            end
+        end
         if stop_err then
             table.insert(remaining, item)
+        elseif item.op == "update" and next(item.fields) == nil then -- luacheck: ignore 542
+            -- only had a position that's not to be sent
         elseif item.op == "update" then
             local ok, err, code = self.api:updateDocument(item.id, item.fields)
             if ok then

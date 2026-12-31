@@ -652,7 +652,9 @@ local function autoSend()
     return state():readSetting("sync_on_close", true) and state():readSetting("since") ~= nil
 end
 
---- The Readwise Reader plugin asks about positions in the documents it downloaded.
+--- The Readwise Reader plugin asks about positions in the documents it downloaded. Readwise
+-- keeps two positions for those, Reader's and Readwise Books', and one can be behind: this
+-- plugin asks too, when Readwise Books' is further on and the other didn't ask.
 function ReadwiseBooks:readerPluginAsks()
     local reader = self.ui.readwise
     return reader and reader.currentEntry and reader:currentEntry() ~= nil
@@ -674,7 +676,8 @@ end
 function ReadwiseBooks:checkBook(when)
     local md5, link = self:openLink()
     if not md5 or self.asking or self.syncing or not self:token() or not isOnline() then return end
-    local ask = when ~= "sleep" and not self:readerPluginAsks()
+    local readers = self:readerPluginAsks()
+    local ask = when ~= "sleep" and not (readers and self.ui.readwise.asking)
     local send = when ~= "open" and autoSend()
     if not ask and not send then return end
     if send or when == "open" then self:flushStats() end
@@ -695,12 +698,12 @@ function ReadwiseBooks:checkBook(when)
         if not got or not lb or lb.status == "deleted" then return end
         self.last_check = os.time()
         percent = self:currentPercent()
-        if when == "sleep" and not self:readerPluginAsks() and sync:movedElsewhere(here, lb) then return end
+        if when == "sleep" and not readers and sync:movedElsewhere(here, lb) then return end
         if ask then remote = sync:newerPosition(here, lb, percent) end
+        if readers and remote and remote < percent then remote = nil end
         -- (while you're being asked where to go on, nothing is sent: it could replace the newer
         -- position. It goes with the next reading.)
-        local reader = self.ui.readwise
-        if send and book and not remote and not (reader and reader.asking) and #sync:pending(book) > 0 then
+        if send and book and not remote and not (readers and self.ui.readwise.asking) and #sync:pending(book) > 0 then
             sync:sendBook(book, lb)
         end
     end)
@@ -764,6 +767,14 @@ function ReadwiseBooks:onReadwiseJump(percent)
     end
 end
 
+--- The Readwise Reader plugin asked about a position, and you stayed where you were.
+function ReadwiseBooks:onReadwiseStay(position)
+    local md5 = self:openLink()
+    if not md5 then return end
+    Sync:new{ state = state() }:get("stay")[md5] = position
+    state():flush()
+end
+
 -- Wi-Fi takes a while to come back after waking, and KOReader isn't always told when it
 -- does (on Kindle the system reconnects by itself): seconds to wait before each look
 local WAKE_WAITS = { 3, 3, 5, 10, 20, 30 }
@@ -785,7 +796,10 @@ function ReadwiseBooks:checkWhenOnline(try)
     self.wake_check = function()
         self.wake_check = nil
         if not self:worthChecking() then return end
-        if not isOnline() then return self:checkWhenOnline(try + 1) end
+        -- (the Readwise Reader plugin looks first)
+        if not isOnline() or (self:readerPluginAsks() and self.ui.readwise.wake_check) then
+            return self:checkWhenOnline(try + 1)
+        end
         self:checkBook("wake")
         self:sendOpenHighlights()
     end
@@ -793,8 +807,8 @@ function ReadwiseBooks:checkWhenOnline(try)
 end
 
 function ReadwiseBooks:onReaderReady()
-    -- let the page show first; the check can take a moment
-    if self:openLink() then UIManager:scheduleIn(1, function() self:checkBook("open") end) end
+    -- let the page show first, and the Readwise Reader plugin look; the check can take a moment
+    if self:openLink() then UIManager:scheduleIn(2, function() self:checkBook("open") end) end
     self:checkUploadLater(UPLOAD_FIRST_CHECK)
 end
 

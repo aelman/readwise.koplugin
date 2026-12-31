@@ -1489,9 +1489,10 @@ function Readwise:collectCurrent()
     if not entry then return end
 
     local percent = self:getLastPercent()
-    -- only send progress if the reader actually moved since opening (opening alone
-    -- can round the position a little, which shouldn't overwrite Readwise's value)
-    local gap = math.min(0.005, Sync.placeGap(self:pageCount()))
+    -- only send progress if a page was turned since opening or waking (opening alone can
+    -- round the position a little, which shouldn't overwrite Readwise's value). One page is
+    -- enough: the count starts again at each waking, so short stretches would never be sent.
+    local gap = Sync.turnGap(self:pageCount())
     local moved = self.opened_percent == nil or percent == nil
         or math.abs(percent - self.opened_percent) >= gap
     if percent and moved and entry.category ~= "pdf" then
@@ -1611,7 +1612,8 @@ end
 --   reconnecting) the position here is sent too, once Reader's has been checked.
 function Readwise:checkPosition(opening)
     local entry = self:currentEntry()
-    if not entry or self.asking or self.syncing then return end
+    local books = self.ui.readwisebooks
+    if not entry or self.asking or self.syncing or (books and books.asking) then return end
     if not opening then self:collectCurrent() end
     local fetched = self:fetchPosition(entry)
     if not opening and not fetched then return end
@@ -1646,6 +1648,8 @@ function Readwise:checkPosition(opening)
         end,
         cancel_callback = function()
             self.asking = nil
+            -- so that the Books to Readwise plugin doesn't ask about the same position
+            self.ui:handleEvent(Event:new("ReadwiseStay", remote))
             send()
         end,
     })

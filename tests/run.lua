@@ -65,6 +65,11 @@ local server = {
     reject_v3_highlight = false,
 }
 local api = {}
+function api:getProgress(id)
+    if server.fail_network then return nil end
+    server.looked_up = (server.looked_up or 0) + 1
+    return (server.progress or {})[id]
+end
 function api:listDocuments(params, on_page)
     table.insert(server.calls, "list " .. (params.location or "*") .. " " .. tostring(params.updatedAfter))
     if server.fail_network then return false, "network_error" end
@@ -653,6 +658,38 @@ p.progress_base = 0.2882
 lib:queueUpdate(p.id, { reading_progress = 0.2890 })
 check(sync:sendPosition(p, 0.2915, 1336) == false, "long book: a few pages read elsewhere aren't replaced at sleep")
 lib:setQueue({})
+check(Sync.turnGap(1571) < 1 / 1571 and Sync.turnGap(1571) > 0.0001 and Sync.turnGap(20) == 0.005 and Sync.turnGap(nil) == 0.005,
+    "long book: one page turned counts as moving")
+-- closing sends the position, unless someone read further on elsewhere
+p.progress_base = 0.2882
+server.progress = { [p.id] = 0.303 }
+lib:queueUpdate(p.id, { reading_progress = 0.2890 })
+server.calls = {}
+sync:flushQueue()
+check(#server.calls == 0 and #lib:queue() == 0 and p.progress_base == 0.2882, "closing: a place further on in Reader is kept")
+check(sync:newerPosition(p, 0.2890, 0.303, 1336) == 0.303, "closing: and it's asked about next time")
+p.progress_base = 0.2882
+lib:queueUpdate(p.id, { reading_progress = 0.2890, location = "later" })
+sync:flushQueue()
+check(#server.calls == 1 and server.calls[1] == "update POS later nil", "closing: other changes are still sent")
+server.progress[p.id] = 0.2882
+lib:queueUpdate(p.id, { reading_progress = 0.303 })
+sync:flushQueue()
+check(p.progress_base == 0.303, "closing: sent when Reader hasn't changed")
+server.progress[p.id] = 0.35
+p.progress_base = 0.35 -- asked about, and you stayed
+lib:queueUpdate(p.id, { reading_progress = 0.304 })
+sync:flushQueue()
+check(p.progress_base == 0.304, "closing: sent after you chose to stay")
+server.progress = nil
+server.looked_up = 0
+for i = 1, Sync.POSITION_CHECKS + 5 do
+    lib:allDocs()["Q" .. i] = { id = "Q" .. i, progress_base = 0.1 }
+    lib:queueUpdate("Q" .. i, { reading_progress = 0.2 })
+end
+sync:flushQueue()
+check(server.looked_up == Sync.POSITION_CHECKS and #lib:queue() == 0, "closing: a limited number is looked up, all are sent")
+for i = 1, Sync.POSITION_CHECKS + 5 do lib:removeDoc("Q" .. i) end
 p.progress_base = 0.4
 check(sync:newerPosition(p, 0.4, 0.415, 20) == nil, "short document: still 2%")
 p.progress_base = nil
