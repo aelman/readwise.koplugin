@@ -1053,7 +1053,7 @@ do
     ui.readwisebooks.newSync = function() return { run = function() table.insert(order, "books")
         if ui.books_fail then return nil, ui.books_fail end
         return { sessions = 2, books = 1, highlights = 4, matched = 0, shelved = 0, added = {}, add_failed = {}, uploaded = {}, processing = {}, upload_failed = {},
-            locked = {}, unreadable = {}, too_large = {}, placed = {}, missing = {}, unmatched = {} } end } end
+            locked = {}, unreadable = {}, too_large = {}, placed = {}, refused = {}, given_up = {}, future = {}, missing = {}, unmatched = {} } end } end
     shown = {}
     package.loaded["ui/uimanager"].show = function(_, x) table.insert(shown, x) end
     ui.readwise:onReadwiseSync()
