@@ -34,8 +34,8 @@ local function plainCover(bb, book)
     local TextBoxWidget = require("ui/widget/textboxwidget")
     local W, H, PAD = Banner.W, Banner.H, 40
     bb:paintBorder(0, 0, W, H, 4, Blitbuffer.COLOR_BLACK)
-    local y = PAD
-    for _i, part in ipairs{ { book.title, "NotoSans-Bold.ttf", 56, 400 }, { book.authors, "NotoSans-Regular.ttf", 36, 120 } } do
+    local y = 370 -- below the ribbon
+    for _i, part in ipairs{ { book.title, "NotoSans-Bold.ttf", 56, 340 }, { book.authors, "NotoSans-Regular.ttf", 36, 120 } } do
         if part[1] and part[1] ~= "" then
             local text = TextBoxWidget:new{ text = part[1], face = face(part[2], part[3]), width = W - 2 * PAD,
                 height = part[4], height_adjust = true, height_overflow_show_ellipsis = true, alignment = "center" }
