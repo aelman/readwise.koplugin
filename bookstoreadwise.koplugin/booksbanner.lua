@@ -13,6 +13,7 @@ local _ = require("gettext")
 
 local Banner = {
     W = 600, H = 900, -- covers are made to fit this, so the banner looks the same on all
+    STYLE = 2, -- what the banner looks like: covers with another style are drawn again (none: a bar, before release)
 }
 
 --- A font face at a size in cover pixels (KOReader scales font sizes by the screen's DPI).
@@ -45,25 +46,51 @@ local function plainCover(bb, book)
     end
 end
 
-local function paintBanner(bb)
+--- A black ribbon with white edges and text, diagonally across the top right corner.
+-- KOReader can't draw turned text, so the ribbon is drawn straight first and then copied over
+-- turned by 45 degrees. Each pixel is the average of four points, for smooth edges.
+local function paintRibbon(bb)
     local Blitbuffer = require("ffi/blitbuffer")
     local TextWidget = require("ui/widget/textwidget")
     local w, h = bb:getWidth(), bb:getHeight()
-    local band, line = math.floor(w * 0.18), math.max(2, math.floor(w * 0.012))
+    -- `middle` is how far the ribbon's center line is from the corner
+    local middle, band, line = w * 0.33, math.max(8, math.floor(w * 0.15)), math.max(1, math.floor(w * 0.012))
     local text
     local px = band * 0.66
     repeat -- smaller if it doesn't fit, as in some languages
         if text then text:free() end
         text = TextWidget:new{ text = _("Finished"), face = face("NotoSans-Bold.ttf", px), fgcolor = Blitbuffer.COLOR_WHITE }
-        px = px * 0.85
-    until text:getSize().w <= w * 0.92 or px < 10
-    -- above the bottom, where KOReader draws its own marks and progress bar
-    local y = math.max(0, math.floor(h * 0.8) - band)
-    bb:paintRect(0, y - line, w, band + 2 * line, Blitbuffer.COLOR_WHITE)
-    bb:paintRect(0, y, w, band, Blitbuffer.COLOR_BLACK)
+        px = px * 0.9
+    until text:getSize().w <= 2 * (middle - px / 2) * 0.92 or px < 10
+
+    local length, height = math.ceil(2 * (middle + band)), band + 2 * line
+    local ribbon = Blitbuffer.new(length, height, Blitbuffer.TYPE_BB8)
+    ribbon:fill(Blitbuffer.COLOR_WHITE)
+    ribbon:paintRect(0, line, length, band, Blitbuffer.COLOR_BLACK)
     local size = text:getSize()
-    text:paintTo(bb, math.floor((w - size.w) / 2), y + math.floor((band - size.h) / 2))
+    text:paintTo(ribbon, math.floor((length - size.w) / 2), line + math.floor((band - size.h) / 2))
     text:free()
+
+    local top, root = middle - height / 2, math.sqrt(2)
+    local reach = math.ceil((middle + height / 2) * root)
+    for y = 0, math.min(h, reach) - 1 do
+        for x = math.max(0, w - reach), w - 1 do
+            local sum, count = 0, 0
+            for i = 0, 3 do
+                -- distances from the corner: to the left, and down
+                local left, down = w - x - 0.25 - 0.5 * (i % 2), y + 0.25 + 0.5 * math.floor(i / 2)
+                local row = math.floor((left + down) / root - top)
+                local column = math.floor((down - left) / root + length / 2)
+                if row >= 0 and row < height and column >= 0 and column < length then
+                    sum, count = sum + ribbon:getPixel(column, row):getColor8().a, count + 1
+                end
+            end
+            if count > 0 then
+                bb:setPixelBlend(x, y, Blitbuffer.Color8A(math.floor(sum / count + 0.5), math.floor(count * 63.75 + 0.5)))
+            end
+        end
+    end
+    ribbon:free()
 end
 
 --- Give a book a cover with the banner.
@@ -92,7 +119,7 @@ function Banner.draw(file, book)
             bb:fill(Blitbuffer.COLOR_WHITE)
             plainCover(bb, book)
         end
-        paintBanner(bb)
+        paintRibbon(bb)
         bb:writePNG(tmp)
         bb:free()
         if lfs.attributes(tmp, "mode") ~= "file" then return false end

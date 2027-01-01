@@ -3,7 +3,7 @@ Books on this device that are on the Finished shelf in Readwise Books: which one
 which have our banner on their cover. No UI here; the caller draws the covers and deletes files.
 
 State: finished = { [file] = { title, authors, book_id, from_reader, cover = size of the cover
-file we made, tries = times drawing it was tried } }
+file we made, style = what its banner looks like, tries = times drawing it was tried } }
 
 @module readwisebooks.finished
 ]]
@@ -52,7 +52,7 @@ end
 -- @param books the books looked at; others that are in the record go by their library book
 -- @param ops { exists(file), is_open(file), cover(file) -> size of its own cover file or nil,
 --   draw(file, record) -> size or nil, uncover(file) }
--- @param opts { banners = true to have them, limit = most covers to draw,
+-- @param opts { banners = true to have them, style = what they look like now, limit = most covers to draw,
 --   progress = function(record) -> false to stop drawing }
 -- @return { drawn = {files}, removed = {files} }
 function Finished.update(state, library, books, ops, opts)
@@ -106,15 +106,15 @@ function Finished.update(state, library, books, ops, opts)
         local rec = records[file]
         if not opts.banners then
             if Finished.removeBanner(rec, file, ops) then table.insert(result.removed, file) end
-        elseif not rec.cover and (rec.tries or 0) < Finished.DRAW_TRIES and not ops.is_open(file)
+        elseif (not rec.cover or rec.style ~= opts.style) and (rec.tries or 0) < Finished.DRAW_TRIES and not ops.is_open(file)
                 and #result.drawn < (opts.limit or math.huge)
-                and not ops.cover(file) then -- (a cover you chose yourself stays)
+                and ops.cover(file) == rec.cover then -- (a cover you chose yourself stays)
             if opts.progress and opts.progress(rec) == false then break end
             rec.tries = (rec.tries or 0) + 1
             state:flush() -- before opening the book, in case that goes wrong
-            rec.cover = ops.draw(file, rec)
-            if rec.cover then
-                rec.tries = nil
+            local size = ops.draw(file, rec) -- from the book's own cover, so banners don't add up
+            if size then
+                rec.cover, rec.style, rec.tries = size, opts.style, nil
                 table.insert(result.drawn, file)
             end
         end
@@ -128,7 +128,7 @@ end
 function Finished.removeBanner(rec, file, ops)
     local ours = rec.cover ~= nil and ops.cover(file) == rec.cover
     if ours then ops.uncover(file) end
-    rec.cover, rec.tries = nil, nil
+    rec.cover, rec.style, rec.tries = nil, nil, nil
     return ours
 end
 

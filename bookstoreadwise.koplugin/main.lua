@@ -1068,7 +1068,7 @@ function ReadwiseBooks:updateFinished(sync, progress)
             reader:keepCleared(finished)
         end
         return Finished.update(state(), sync.library, books, self:finishedOps(), {
-            banners = state():readSetting("finished_banner") ~= false,
+            banners = state():readSetting("finished_banner") ~= false, style = Banner.STYLE,
             limit = not progress and 3 or nil, progress = progress,
         })
     end)

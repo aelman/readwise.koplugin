@@ -1237,6 +1237,14 @@ do
     local before = drawn
     r = Finished.update(st, lib, books, ops, on)
     check(#r.drawn == 0 and drawn == before, "finished: drawn once, failures not tried forever")
+    -- a new look: drawn again, except on covers that aren't ours
+    local old_cover = covers["/b/done"]
+    r = Finished.update(st, lib, books, ops, { banners = true, style = 2 })
+    check(#r.drawn == 1 and covers["/b/done"] ~= old_cover and st.data.finished["/b/done"].style == 2 and covers["/b/linked"] == 55,
+        "finished: drawn again when the banner's look changes")
+    r = Finished.update(st, lib, books, ops, { banners = true, style = 2 })
+    check(#r.drawn == 0, "finished: and only once")
+    on.style = 2
     -- a quiet sync that doesn't look at every book
     Finished.update(st, lib, {}, ops, on)
     check(#Finished.list(st, ops.exists) == 3 and covers["/b/done"], "finished: books not looked at are kept")
