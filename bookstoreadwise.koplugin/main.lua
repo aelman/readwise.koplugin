@@ -50,7 +50,9 @@ local _ = require("gettext")
 local T = FFIUtil.template
 
 local API = require("booksapi")
+local Banner = require("booksbanner")
 local Epub = require("booksepub")
+local Finished = require("booksfinished")
 local Match = require("booksmatch")
 local Stats = require("booksstats")
 local Sync = require("bookssync")
@@ -112,6 +114,8 @@ end
 function ReadwiseBooks:onDispatcherRegisterActions()
     Dispatcher:registerAction("readwise_books_sync", { category = "none", event = "ReadwiseBooksSync",
         title = _("Readwise: sync books only"), general = true })
+    Dispatcher:registerAction("readwise_books_finished", { category = "none", event = "ReadwiseFinishedBooks",
+        title = _("Readwise: finished books"), general = true })
 end
 
 function ReadwiseBooks:onReadwiseBooksSync()
@@ -341,6 +345,9 @@ local function summary(stats)
     end
     books(stats.placed, _("Position updated for the Readwise apps: %1\nIf an app still opens the book at the old place, close the app completely and reopen it."))
     if stats.shelved > 0 then table.insert(lines, T(_("Moved %1 books to a new shelf."), stats.shelved)) end
+    if (stats.finished or 0) > 0 then
+        table.insert(lines, T(_("Finished in Readwise and still on this device: %1\nRemove them with Finished books in the Readwise menu."), stats.finished))
+    end
     if #stats.missing > 0 then
         table.insert(lines, T(_("No longer in Readwise Books, matched again next time: %1"), table.concat(stats.missing, ", ")))
     end
@@ -464,9 +471,8 @@ end
 function ReadwiseBooks:runSync()
     if not self:token() then return nil, ERRORS.no_token end
     self.syncing = true
-    local db
+    local db, sync
     local ok, stats, err = pcall(function()
-        local sync
         sync, db = self:newSync(true)
         return sync:run(function(text, how)
             -- "update"/"busy": redraw the message in place; "busy" also skips looking for taps
@@ -476,6 +482,12 @@ function ReadwiseBooks:runSync()
     self.syncing = nil
     if not ok then stats, err = nil, stats end
     if db then db:close() end
+    if stats then
+        stats.banners = self:updateFinished(sync, function(book)
+            return Trapper:info(T(_("Adding Finished banners\n%1"), book.title or ""))
+        end)
+        stats.finished = #self:finishedBooks()
+    end
     Trapper:reset()
     if stats then return summary(stats) end
     return nil, errorText(err), err
@@ -516,6 +528,7 @@ function ReadwiseBooks:onCloseDocument()
         local sync, db = self:newSync()
         local ok, stats = pcall(sync.run, sync)
         if db then db:close() end
+        if ok and stats then self:updateFinished(sync) end
         if ok and stats and stats.highlights > 0 then
             Notification:notify(T(_("Readwise: sent %1 reading sessions and %2 highlights"), stats.sessions, stats.highlights))
         elseif ok and stats and stats.sessions > 0 then
@@ -983,6 +996,245 @@ function ReadwiseBooks:chooseFromLibrary(book, sync)
     end)
 end
 
+-- Finished books --------------------------------------------------------------
+
+local function realPath(file) return FFIUtil.realpath(file) or file end
+local function fileExists(file) return lfs.attributes(file, "mode") == "file" end
+
+--- The Readwise Reader plugin, if it's there and knows about finished books.
+function ReadwiseBooks:readerPlugin()
+    local reader = self.ui.readwise
+    return reader and reader.bookFiles and reader.bookCleared and reader or nil
+end
+
+function ReadwiseBooks:isOpen(file)
+    -- (after closing a book, another one can be open already, in a reader of its own)
+    local ReaderUI = package.loaded["apps/reader/readerui"]
+    local reading = ReaderUI and ReaderUI.instance and ReaderUI.instance.document
+    for _i, open in pairs({ self:openFile(), reading and reading.file }) do
+        if realPath(open) == realPath(file) then return true end
+    end
+    return false
+end
+
+--- What Finished.update needs to work with files and covers.
+function ReadwiseBooks:finishedOps()
+    return {
+        exists = fileExists,
+        is_open = function(file) return self:isOpen(file) end,
+        cover = Banner.size,
+        draw = Banner.draw,
+        uncover = function(file)
+            Banner.remove(file)
+            local ds = self:isOpen(file) and self.ui.doc_settings
+            if ds and ds.getCustomCoverFile then ds:getCustomCoverFile(true) end -- (it remembers)
+        end,
+    }
+end
+
+--- Make the file browser, history and collections pick up changed covers.
+local function announceCovers(files)
+    if #files == 0 then return end
+    for _i, file in ipairs(files) do
+        UIManager:broadcastEvent(Event:new("InvalidateMetadataCache", file))
+    end
+    UIManager:broadcastEvent(Event:new("BookMetadataChanged"))
+end
+
+--- After a sync: find the finished books on this device, and put the banner on their covers.
+-- Trouble here doesn't affect the sync.
+-- @param sync the Sync that ran
+-- @param progress function(book) -> false to stop. Without it (in a quiet sync), only books in
+--   KOReader's history are looked at, and a few covers drawn
+-- @return number of banners added
+function ReadwiseBooks:updateFinished(sync, progress)
+    if not sync.library then return 0 end
+    local ok, result = pcall(function()
+        local books, seen = {}, {}
+        local function add(b)
+            local file = realPath(b.file)
+            if seen[file] then return end
+            seen[file] = true
+            table.insert(books, { file = file, title = b.title, authors = b.authors, isbns = b.isbns, md5 = b.md5,
+                from_reader = b.from_reader })
+        end
+        for _i, b in ipairs(sync.local_books) do add(b) end
+        local reader = self:readerPlugin()
+        if reader then
+            -- also books that were never opened here
+            for _i, b in ipairs(progress and reader:bookFiles() or {}) do add(b) end
+            local finished = {}
+            for _i, lb in ipairs(sync.library) do finished[lb.id] = lb.status == "finished" or nil end
+            reader:keepCleared(finished)
+        end
+        return Finished.update(state(), sync.library, books, self:finishedOps(), {
+            banners = state():readSetting("finished_banner") ~= false, style = Banner.STYLE,
+            limit = not progress and 3 or nil, progress = progress,
+        })
+    end)
+    if not ok then
+        logger.warn("Readwise Books: looking for finished books failed", result)
+        return 0
+    end
+    local changed = {}
+    for _i, list in ipairs({ result.drawn, result.removed }) do
+        for _j, file in ipairs(list) do table.insert(changed, file) end
+    end
+    announceCovers(changed)
+    return #result.drawn
+end
+
+--- Take off all banners (when they're turned off in the settings).
+function ReadwiseBooks:removeBanners()
+    local changed, ops = {}, self:finishedOps()
+    for file, rec in pairs(state():readSetting("finished") or {}) do
+        if Finished.removeBanner(rec, file, ops) then table.insert(changed, file) end
+    end
+    state():flush()
+    announceCovers(changed)
+end
+
+function ReadwiseBooks:finishedBooks() return Finished.list(state(), fileExists) end
+
+function ReadwiseBooks:onReadwiseFinishedBooks()
+    self:showFinished()
+    return true
+end
+
+--- List the finished books on this device, to remove them in one go. Those that came from
+-- Readwise are ticked; your own files can't be downloaded again, so you tick those yourself.
+function ReadwiseBooks:showFinished()
+    local books = self:finishedBooks()
+    if #books == 0 then
+        UIManager:show(InfoMessage:new{ text = _("None of the books on this device were on your Finished shelf in Readwise Books at the last sync.") })
+        return
+    end
+    local menu
+    for _i, b in ipairs(books) do
+        b.size = lfs.attributes(b.file, "size") or 0
+        b.open = self:isOpen(b.file)
+        b.ticked = b.from_reader == true and not b.open
+    end
+    local function ticked()
+        local out, size = {}, 0
+        for _i, b in ipairs(books) do
+            if b.ticked then
+                table.insert(out, b)
+                size = size + b.size
+            end
+        end
+        return out, util.getFriendlySize(size)
+    end
+    local items
+    function items()
+        local chosen, size = ticked()
+        local out = { {
+            text = #chosen > 0 and T(_("Remove ticked books from this device: %1"), #chosen) or _("Tick the books to remove"),
+            mandatory = #chosen > 0 and size or nil,
+            bold = true, dim = #chosen == 0 or nil,
+            callback = function()
+                if #chosen > 0 then self:confirmClear(chosen, size, menu) end
+            end,
+        } }
+        local all = true
+        for _i, b in ipairs(books) do all = all and (b.ticked or b.open) end
+        table.insert(out, {
+            text = all and _("Untick all") or _("Tick all"),
+            callback = function()
+                for _i, b in ipairs(books) do b.ticked = not all and not b.open end
+                menu:switchItemTable(nil, items(), -1)
+            end,
+        })
+        for _i, b in ipairs(books) do
+            table.insert(out, {
+                text = (b.ticked and "☑ " or "☐ ") .. b.title,
+                mandatory = b.open and _("open now") or b.from_reader and _("from Readwise") or _("your own file"),
+                dim = b.open or nil,
+                callback = function()
+                    if b.open then return end
+                    b.ticked = not b.ticked
+                    menu:switchItemTable(nil, items(), -1)
+                end,
+            })
+        end
+        return out
+    end
+    menu = Menu:new{
+        title = _("Finished in Readwise"),
+        subtitle = _("Tap a book to tick or untick it"),
+        item_table = items(),
+        covers_fullscreen = true,
+        is_borderless = true,
+        is_popout = false,
+    }
+    -- (the usual handler closes some menus after a tap)
+    menu.onMenuSelect = function(_menu, item)
+        if item.callback then item.callback() end
+        return true
+    end
+    UIManager:show(menu)
+end
+
+function ReadwiseBooks:confirmClear(books, size, menu)
+    local titles, own = {}, 0
+    for i, b in ipairs(books) do
+        if i <= 8 then table.insert(titles, "• " .. b.title) end
+        if not b.from_reader then own = own + 1 end
+    end
+    if #books > 8 then table.insert(titles, T(_("… and %1 more"), #books - 8)) end
+    local text = T(_("Delete the files of these finished books from this device (%1)?\n\n%2\n\nNothing changes in Readwise. Your reading positions and highlights stay on this device."),
+        size, table.concat(titles, "\n"))
+    if own > 0 then
+        text = text .. "\n\n" .. T(_("Your own files, not downloaded from Readwise: %1. This can't be undone, so make sure you have a copy if you may want them again."), own)
+    end
+    UIManager:show(ConfirmBox:new{
+        text = text,
+        ok_text = _("Delete"),
+        ok_callback = function()
+            UIManager:close(menu)
+            local failed = self:clearBooks(books)
+            local done = T(_("Finished books removed from this device: %1"), #books - #failed)
+            if #failed > 0 then done = done .. "\n\n" .. T(_("Couldn't delete:\n%1"), table.concat(failed, "\n")) end
+            UIManager:show(InfoMessage:new{ text = done })
+        end,
+    })
+end
+
+--- Delete the files of these books. KOReader's data for books you opened (position, highlights)
+-- stays, so it's there again if the file comes back.
+-- @return list of files that couldn't be deleted
+function ReadwiseBooks:clearBooks(books)
+    local ReadHistory, ReadCollection = require("readhistory"), require("readcollection")
+    local records, reader, ops = state():readSetting("finished") or {}, self:readerPlugin(), self:finishedOps()
+    local failed, gone = {}, {}
+    for _i, b in ipairs(books) do
+        local file = b.file
+        -- (looked up while the file is there: paths can't be resolved later)
+        local entry = reader and reader:entryOf(file)
+        if self:isOpen(file) or not os.remove(file) then
+            table.insert(failed, file)
+        else
+            table.insert(gone, file)
+            if records[file] then Finished.removeBanner(records[file], file, ops) end
+            records[file] = nil
+            local ok, err = pcall(function()
+                local has_list, BookList = pcall(require, "ui/widget/booklist")
+                if has_list and BookList.resetBookInfoCache then BookList.resetBookInfoCache(file) end
+                ReadHistory:fileDeleted(file)
+                ReadCollection:removeItem(file)
+            end)
+            if not ok then logger.warn("Readwise Books: history or collections not updated", err) end
+            if reader then reader:bookCleared(b, entry) end
+        end
+    end
+    state():flush()
+    if reader then reader:updateCollections() end
+    announceCovers(gone)
+    local FileManager = require("apps/filemanager/filemanager")
+    if FileManager.instance then FileManager.instance:onRefresh() end
+    return failed
+end
+
 -- Menu ------------------------------------------------------------------------
 
 --- Menu items for books, also used by the Readwise Reader plugin, which shows one menu for both.
@@ -991,6 +1243,13 @@ function ReadwiseBooks:menuParts()
         match = {
             text = _("Match books"),
             callback = function() self:showMatches() end,
+        },
+        finished = {
+            text_func = function()
+                local n = #self:finishedBooks()
+                return n > 0 and T(_("Finished books: %1"), n) or _("Finished books")
+            end,
+            callback = function() self:showFinished() end,
         },
         last_sync = {
             text_func = function()
@@ -1006,6 +1265,21 @@ function ReadwiseBooks:menuParts()
                 callback = function()
                     state():saveSetting("update_shelves", state():readSetting("update_shelves") == false)
                     state():flush()
+                end,
+            },
+            {
+                text = _("Finished banner on covers"),
+                help_text = _("Books on this device that are on your Finished shelf in Readwise Books get a banner on their cover. It's updated at every sync."),
+                checked_func = function() return state():readSetting("finished_banner") ~= false end,
+                callback = function()
+                    local on = state():readSetting("finished_banner") == false
+                    state():saveSetting("finished_banner", on)
+                    state():flush()
+                    if on then
+                        UIManager:show(InfoMessage:new{ text = _("The banners are added at the next sync.") })
+                    else
+                        self:removeBanners()
+                    end
                 end,
             },
             {
@@ -1059,13 +1333,14 @@ function ReadwiseBooks:addToMainMenu(menu_items)
     local reader = self.ui.readwise
     if reader and reader.has_books_menu then return end -- it's in that plugin's menu
     local parts = self:menuParts()
-    parts.match.separator = true
+    parts.finished.separator = true
     menu_items.readwisebooks = {
         text = _("Books to Readwise"),
         sorting_hint = "tools",
         sub_item_table = {
             { text = _("Sync now"), callback = function() self:syncNow() end },
             parts.match,
+            parts.finished,
             { text = _("Settings"), sub_item_table = parts.settings },
             parts.last_sync,
         },

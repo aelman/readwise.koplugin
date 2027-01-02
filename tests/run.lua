@@ -822,6 +822,23 @@ do
     st = run()
     check(lib:getDoc("01EPUBinbox") == nil, "unfinished epubs: turned off, those from unsynced locations go")
     for id in pairs(lib:allDocs()) do lib:removeDoc(id) end
+    -- finished books you removed from the device aren't downloaded again by a sync
+    for id in pairs(lib:allDocs()) do lib:removeDoc(id) end
+    lib:set("max_per_location", 10)
+    lib:set("locations", { later = true })
+    lib:set("unfinished_epubs", true)
+    server.docs = { doc("mine", "later", 0.5), doc("gone", "later", 0.5), doc("any", "new", 0.5) }
+    lib:set("cleared_books", { { title = "Epub gone", book_id = 1 }, { title = "Other title", id = "01EPUBany", book_id = 2 } })
+    st = run()
+    check(table.concat(fetched, ",") == "mine" and st.downloaded == 1, "cleared: not downloaded again, by title or document (" .. table.concat(fetched, ",") .. ")")
+    api.getDocument = function(_, id) for _, d in ipairs(server.docs) do if d.id == id then return true, d end end end
+    Sync:new(lib, api):downloadDocument("01EPUBgone")
+    check(Sync.fileExists(lib:getDoc("01EPUBgone").file) and #lib:get("cleared_books") == 1, "cleared: downloaded when you ask for it")
+    lib:set("cleared_books", {})
+    run()
+    check(table.concat(fetched, ",") == "any", "cleared: downloaded again once it's not cleared")
+    lib:set("unfinished_epubs", false)
+    for id in pairs(lib:allDocs()) do lib:removeDoc(id) end
     lib:set("locations", old.locations) lib:set("max_per_location", old.max)
     api.downloadFile, server.docs = old.download, old.docs
 end
